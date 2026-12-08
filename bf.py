@@ -1,5 +1,4 @@
 import re
-import sys
 import time
 import base64
 import json
@@ -7,7 +6,6 @@ import hashlib
 import logging
 import os
 import subprocess
-import unicodedata
 from datetime import datetime, timedelta
 from urllib.parse import urlparse, unquote, quote_plus
 
@@ -17,6 +15,7 @@ import openpyxl
 import pandas as pd
 
 # Optional: load secrets from a local .env file if python-dotenv is installed.
+# This is silent/no-op if the package or file isn't present.
 try:
     from dotenv import load_dotenv
     load_dotenv()
@@ -34,32 +33,31 @@ except ImportError:
     _NLP_AVAILABLE = False
 
 # =============================================================================
-#  CONFIG  —  BURKINA FASO EDITION (French-first, English supported)
+#  CONFIG
 # =============================================================================
 
-SEARCH_LOCATION  = "Burkina Faso"
 SHEET_NAME       = "Sheet1"
 DELAY_S          = 2.0
 FETCH_CHAR_LIMIT = 120_000
 
-MAX_PAGES       = 0   # 0 = unlimited
+MAX_PAGES = 0   # 0 = unlimited
 MAX_EMPTY_PAGES = 5
-JOB_LIMIT       = 0   # 0 = no cap
+JOB_LIMIT = 0   # 0 = no cap
 
 OUTPUT_FILE        = "jobs_output.xlsx"
 PROCESSED_IDS_FILE = "processed_jobs_burkina_faso.csv"
 
-# ── WordPress (secrets via environment variables) ───────────────────────────
+# ── WordPress (secrets via environment variables — see header docstring) ────
 WP_URL      = os.environ.get("WP_BASE_URL", "")
 WP_USER     = os.environ.get("WP_USERNAME", "")
 WP_PASSWORD = os.environ.get("WP_APP_PASSWORD", "")
 INTERNAL_BOT_KEY = os.environ.get("INTERNAL_BOT_KEY", "")
 WP_BASE        = WP_URL.rstrip("/")
-WP_JOBS_URL    = f"{WP_BASE}/job-listings"
-WP_COMPANY_URL = f"{WP_BASE}/companies"
+WP_JOBS_URL    = f"{WP_BASE}/job-listings"     # ✅
+WP_COMPANY_URL = f"{WP_BASE}/companies"        # ✅
 WP_MEDIA_URL   = f"{WP_BASE}/media"
 
-# ── Mistral (secret via environment variable) ───────────────────────────────
+# ── Mistral (secret via environment variable — see header docstring) ────────
 MISTRAL_API_KEY = os.environ.get("MISTRAL_API_KEY", "")
 MISTRAL_MODEL   = "mistral-small-latest"
 MISTRAL_URL     = "https://api.mistral.ai/v1/chat/completions"
@@ -78,7 +76,7 @@ for _var, _val, _feature in [
         )
 
 # =============================================================================
-#  KEYWORDS  (French terms first — most Burkina Faso postings are in French)
+#  KEYWORDS
 # =============================================================================
 
 SEARCH_KEYWORDS = [
@@ -96,6 +94,7 @@ SEARCH_KEYWORDS = [
 logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 log = logging.getLogger(__name__)
 
+import sys
 _USE_COLOUR = sys.stdout.isatty()
 
 def _c(code, text):
@@ -112,9 +111,6 @@ C_DIVIDER = lambda: _c("2", "─" * 72)
 
 # =============================================================================
 #  ROTATING USER-AGENTS
-#  NOTE: Accept-Language / X-Li-Lang stay English on purpose — the LinkedIn
-#  selectors below parse English labels ("Employment type", "Job function").
-#  Job descriptions remain in their original language either way.
 # =============================================================================
 
 USER_AGENTS = [
@@ -188,60 +184,31 @@ MONTH_MAP = {
     "jul":6,"aug":7,"sep":8,"oct":9,"nov":10,"dec":11,
 }
 
-# French months (1-indexed), with and without accents
-FR_MONTHS = {
-    "janvier":1,"février":2,"fevrier":2,"mars":3,"avril":4,"mai":5,"juin":6,
-    "juillet":7,"août":8,"aout":8,"septembre":9,"octobre":10,"novembre":11,
-    "décembre":12,"decembre":12,
-}
-
 JOB_TYPE_MAPPING = {
     "full-time": "full-time", "full time": "full-time",
     "part-time": "part-time", "part time": "part-time",
     "contract":  "contract",  "temporary": "temporary",
     "internship":"internship","freelance": "freelance",
     "volunteer": "volunteer",
-    # French equivalents
-    "temps plein": "full-time", "temps partiel": "part-time",
-    "cdi": "full-time", "cdd": "contract", "contrat": "contract",
-    "intérim": "temporary", "interim": "temporary", "temporaire": "temporary",
-    "stage": "internship", "stagiaire": "internship",
-    "bénévolat": "volunteer", "benevolat": "volunteer",
 }
 
-# Industry inference keywords (for company-site harvesting) — EN + FR
+# Industry inference keywords (for company-site harvesting)
 INDUSTRY_KEYWORDS = [
-    ("Information Technology", ["software","technology","it services","tech company","saas","cloud computing","it solutions",
-                                "informatique","logiciel","numérique","solutions digitales"]),
-    ("Finance & Banking", ["bank","financial services","fintech","insurance","investment","asset management",
-                           "banque","assurance","microfinance","services financiers","institution financière"]),
-    ("Construction & Real Estate", ["construction","real estate","property development","contracting","engineering & construction",
-                                    "btp","bâtiment","immobilier","travaux publics","génie civil"]),
-    ("Oil & Gas / Energy", ["oil and gas","petroleum","energy","renewable energy","power generation",
-                            "énergie","energie","mines","mine d'or","électricité","hydrocarbures","solaire"]),
-    ("Healthcare", ["healthcare","hospital","clinic","pharmaceutical","medical",
-                    "santé","hôpital","clinique","pharmacie","médical"]),
-    ("Retail & E-commerce", ["retail","e-commerce","ecommerce","shopping","fmcg",
-                             "commerce de détail","grande distribution","distribution"]),
-    ("Manufacturing", ["manufacturing","factory","industrial","production facility",
-                       "usine","industrie","fabrication","transformation"]),
-    ("Hospitality & Tourism", ["hospitality","hotel","tourism","travel agency","resort",
-                               "hôtellerie","hôtel","tourisme","restauration"]),
-    ("Education", ["education","school","university","training institute","academy",
-                   "éducation","école","université","institut de formation"]),
-    ("Logistics & Transportation", ["logistics","shipping","freight","transportation","supply chain",
-                                    "logistique","transport","fret","transit"]),
-    ("Telecommunications", ["telecom","telecommunications","mobile network","internet service provider",
-                            "télécommunications","télécoms","opérateur mobile"]),
-    ("Consulting", ["consulting","advisory","professional services",
-                    "conseil","cabinet de conseil","services professionnels"]),
-    ("Media & Entertainment", ["media","entertainment","broadcasting","publishing","advertising agency",
-                               "médias","audiovisuel","édition","agence de communication"]),
-    ("Agriculture", ["agriculture","farming","agribusiness",
-                     "agricole","coton","agro-alimentaire","agroalimentaire","élevage","agro-industrie"]),
-    ("Government & Non-Profit", ["government","ministry","non-profit","ngo","public sector",
-                                 "gouvernement","ministère","organisation non gouvernementale",
-                                 "organisation internationale","secteur public","association","humanitaire"]),
+    ("Information Technology", ["software","technology","it services","tech company","saas","cloud computing","it solutions"]),
+    ("Finance & Banking", ["bank","financial services","fintech","insurance","investment","asset management"]),
+    ("Construction & Real Estate", ["construction","real estate","property development","contracting","engineering & construction"]),
+    ("Oil & Gas / Energy", ["oil and gas","petroleum","energy","renewable energy","power generation"]),
+    ("Healthcare", ["healthcare","hospital","clinic","pharmaceutical","medical"]),
+    ("Retail & E-commerce", ["retail","e-commerce","ecommerce","shopping","fmcg"]),
+    ("Manufacturing", ["manufacturing","factory","industrial","production facility"]),
+    ("Hospitality & Tourism", ["hospitality","hotel","tourism","travel agency","resort"]),
+    ("Education", ["education","school","university","training institute","academy"]),
+    ("Logistics & Transportation", ["logistics","shipping","freight","transportation","supply chain"]),
+    ("Telecommunications", ["telecom","telecommunications","mobile network","internet service provider"]),
+    ("Consulting", ["consulting","advisory","professional services"]),
+    ("Media & Entertainment", ["media","entertainment","broadcasting","publishing","advertising agency"]),
+    ("Agriculture", ["agriculture","farming","agribusiness"]),
+    ("Government & Non-Profit", ["government","ministry","non-profit","ngo","public sector"]),
 ]
 
 # =============================================================================
@@ -259,14 +226,12 @@ def blank_if_linkedin(value: str) -> str:
     return "" if is_linkedin_url(value) else value
 
 # =============================================================================
-#  BAD COMPANY NAME / LOGIN-WALL HELPERS
+#  v7: BAD COMPANY NAME / LOGIN-WALL HELPERS
 # =============================================================================
 
 BAD_COMPANY_NAMES = {
     "sign in", "linkedin", "join now", "log in", "login",
     "join linkedin", "welcome back", "",
-    # French login-wall variants
-    "se connecter", "s'identifier", "rejoindre", "connexion", "s'inscrire",
 }
 
 def is_bad_company_name(name: str) -> bool:
@@ -294,8 +259,9 @@ def extract_company_from_job_url(job_url: str) -> str:
     slug = m.group(1).replace("-", " ").strip()
     if not slug:
         return ""
-    return " ".join(w.upper() if len(w) <= 3 and w.isalpha() else w.title()
-                    for w in slug.split()).strip()
+    # Title-case but keep common acronyms upper if all-caps in slug originally
+    return " ".join(w.upper() if len(w) <= 3 and w.isalpha() and w == w else w.title()
+                     for w in slug.split()).title()
 
 # =============================================================================
 #  MOJIBAKE / TEXT HELPERS
@@ -323,79 +289,67 @@ def sanitize_text(text, is_url=False, is_email=False) -> str:
         return re.sub(r"[ \t\r\n\f\v]+", " ", text).strip()
     text = re.sub(r"#+\s*", "", text)
     text = re.sub(r"\*\*", "", text)
-    # Keep Latin-1 Supplement + Latin Extended-A (é è à ç ô î œ « » …), dashes,
-    # curly quotes, bullets and the euro sign so French text survives intact.
+    # v7: keep Arabic ranges (U+0600-U+06FF Arabic, U+0750-U+077F Arabic Supplement)
+    # so Arabic-language job descriptions aren't reduced to stray punctuation.
     text = re.sub(
-        r"[^\x20-\x7E\n\u00A0-\u017F\u2013\u2014\u2018-\u201D\u2022\u2026\u20AC]",
+        r"[^\x20-\x7E\n\u00C0-\u017F\u0600-\u06FF\u0750-\u077F\u2013\u2014\u2018-\u201D\u2022]",
         "", text
     )
     text = re.sub(r"[ \t]+", " ", text)
     return re.sub(r"\n{3,}", "\n\n", text).strip()
 
-def _slugify(s: str, maxlen: int = 80) -> str:
-    """ASCII slug that handles accents: 'Ingénieur Électricien' -> 'ingenieur-electricien'."""
-    s = unicodedata.normalize("NFKD", s or "").encode("ascii", "ignore").decode()
-    s = re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")
-    return s[:maxlen]
-
 # =============================================================================
-#  LANGUAGE DETECTION  (fr / en / other)
+#  v7: LANGUAGE DETECTION HELPERS
 # =============================================================================
 
-_FR_WORDS = {"le","la","les","des","du","de","et","en","un","une","pour","dans","avec","sur",
-             "au","aux","est","sont","nous","vous","votre","notre","être","par","ou","que",
-             "qui","ans","il","elle","ce","cette","ses","leur","pas","plus"}
-_EN_WORDS = {"the","and","of","to","in","for","with","on","is","are","we","you","your","our",
-             "be","by","or","that","who","will","years","experience","as","at","an","this"}
 _ARABIC_CHAR_RE = re.compile(r"[\u0600-\u06FF\u0750-\u077F]")
+_LATIN_CHAR_RE  = re.compile(r"[A-Za-z]")
 
 def detect_text_language(text: str) -> str:
     """
-    Lightweight heuristic. Returns 'fr', 'en', or 'other' (e.g. Arabic).
-    Defaults to 'fr' on empty/tied input (Burkina Faso is French-speaking).
+    Very lightweight heuristic language detector for the purpose of deciding
+    whether to run the English-oriented paraphrase prompts.
+    Returns "ar" if the text is predominantly Arabic, otherwise "en".
     """
     if not text:
-        return "fr"
-    if len(_ARABIC_CHAR_RE.findall(text)) / max(len(text), 1) > 0.3:
-        return "other"
-    words = re.findall(r"[a-zàâçéèêëîïôûùüÿœ']+", text.lower())
-    if not words:
-        return "other"
-    fr = sum(w in _FR_WORDS for w in words)
-    en = sum(w in _EN_WORDS for w in words)
-    return "en" if en > fr else "fr"
+        return "en"
+    arabic_chars = len(_ARABIC_CHAR_RE.findall(text))
+    latin_chars  = len(_LATIN_CHAR_RE.findall(text))
+    total = arabic_chars + latin_chars
+    if total == 0:
+        return "en"
+    if arabic_chars / total >= 0.4:
+        return "ar"
+    return "en"
 
 # =============================================================================
-#  NLP TOOLS (lazy init, multilingual)
+#  NLP TOOLS (lazy init)
 # =============================================================================
 
-_grammar_tools: dict = {}
-_sim_model = None
+_grammar_tool = None
+_sim_model    = None
 
-def _get_grammar_tool(lang: str = "en"):
-    if lang not in _grammar_tools and _NLP_AVAILABLE:
+def _get_grammar_tool():
+    global _grammar_tool
+    if _grammar_tool is None and _NLP_AVAILABLE:
         try:
-            code = "fr" if lang == "fr" else "en-US"
-            _grammar_tools[lang] = language_tool_python.LanguageTool(
-                code, remote_server="https://api.languagetool.org")
+            _grammar_tool = language_tool_python.LanguageTool(
+                "en-US", remote_server="https://api.languagetool.org")
         except Exception as e:
-            log.warning(f"LanguageTool init failed ({lang}): {e}")
-            _grammar_tools[lang] = None
-    return _grammar_tools.get(lang)
+            log.warning(f"LanguageTool init failed: {e}")
+    return _grammar_tool
 
 def _get_sim_model():
     global _sim_model
     if _sim_model is None and _NLP_AVAILABLE:
         try:
-            # Multilingual so French<->French similarity is meaningful
-            _sim_model = SentenceTransformer(
-                "paraphrase-multilingual-MiniLM-L12-v2", device="cpu")
+            _sim_model = SentenceTransformer("all-MiniLM-L6-v2", device="cpu")
         except Exception as e:
             log.warning(f"SentenceTransformer init failed: {e}")
     return _sim_model
 
-def grammar_correct(text: str, lang: str = "en") -> str:
-    tool = _get_grammar_tool(lang)
+def grammar_correct(text: str) -> str:
+    tool = _get_grammar_tool()
     if tool:
         try:
             return language_tool_python.utils.correct(text, tool.check(text))
@@ -412,21 +366,20 @@ def similarity_score(a: str, b: str) -> float:
         except Exception:
             pass
     def tokens(s):
-        return set(re.sub(r"[^a-z0-9àâçéèêëîïôûùüÿœ ]", " ", s.lower()).split())
+        return set(re.sub(r"[^a-z0-9 ]", " ", s.lower()).split())
     ta, tb = tokens(a), tokens(b)
     if not ta or not tb: return 0.0
     return len(ta & tb) / max(len(ta), len(tb))
 
-def clean_output(text: str, lang: str = "en") -> str:
+def clean_output(text: str) -> str:
     text = _fix_mojibake(text)
     for pat in [r"\[/?INST\]", r"</?s>",
-                r"(?i)^\s*(rewritten?|rephrased?|output|paraphrase[d]?|réécrit|reformulé|"
-                r"intitulé|titre|texte|slogan)\s*:\s*",
+                r"(?i)(rewritten?|rephrased?|output|paraphrase[d]?)[:\s]+",
                 r"\*\*", r"###", r"---"]:
         text = re.sub(pat, "", text)
     text = re.sub(r"[ \t]+", " ", text)
     text = re.sub(r"\n{3,}", "\n\n", text)
-    return grammar_correct(text.strip(), lang)
+    return grammar_correct(text.strip())
 
 # =============================================================================
 #  MISTRAL API
@@ -458,28 +411,6 @@ def mistral_generate(prompt: str, max_tokens: int = 400, temperature: float = 0.
         return ""
 
 # =============================================================================
-#  PARAPHRASE PROMPTS (language-aware)
-# =============================================================================
-
-PROMPTS = {
-    "en": {
-        "title": "Rewrite this job title professionally using different words. Output ONLY the rewritten title, nothing else. Keep it between 2 and 12 words.\n\nJob title: {t}",
-        "desc":  "Rewrite this job description paragraph professionally. Keep ALL facts, requirements, and responsibilities. Use different sentence structure and vocabulary. Output ONLY the rewritten paragraph — no labels, no explanation.\n\nOriginal:\n{t}",
-        "co":    "Rewrite this company description professionally. Preserve all facts. Use different wording. Output ONLY the rewritten description.\n\nOriginal:\n{t}",
-        "tag":   "Rewrite this company tagline as a crisp, professional phrase. Output ONLY the rewritten tagline (5–12 words). No explanation.\n\nOriginal: {t}",
-    },
-    "fr": {
-        "title": "Reformule cet intitulé de poste de façon professionnelle, avec des mots différents. Réponds UNIQUEMENT avec l'intitulé reformulé, en français, entre 2 et 12 mots.\n\nIntitulé : {t}",
-        "desc":  "Reformule ce paragraphe d'offre d'emploi de façon professionnelle, en français. Conserve TOUS les faits, exigences et responsabilités. Utilise une structure de phrase et un vocabulaire différents. Réponds UNIQUEMENT avec le paragraphe reformulé, sans étiquette ni explication.\n\nOriginal :\n{t}",
-        "co":    "Reformule cette présentation d'entreprise de façon professionnelle, en français. Conserve tous les faits. Utilise des formulations différentes. Réponds UNIQUEMENT avec le texte reformulé.\n\nOriginal :\n{t}",
-        "tag":   "Reformule ce slogan d'entreprise en une phrase courte et professionnelle, en français (5 à 12 mots). Réponds UNIQUEMENT avec le slogan.\n\nOriginal : {t}",
-    },
-}
-
-def _norm_lang(lang: str) -> str:
-    return lang if lang in PROMPTS else "fr"
-
-# =============================================================================
 #  PARAPHRASE FUNCTIONS
 # =============================================================================
 
@@ -495,15 +426,14 @@ def _print_wrapped(text: str, prefix: str = "   ", width: int = 100):
         print(f"{prefix}{' '.join(line)}")
 
 
-def paraphrase_title(title: str, lang: str = "fr") -> str:
+def paraphrase_title(title: str) -> str:
     if not ENABLE_PARAPHRASE:
         return title
-    lang  = _norm_lang(lang)
     clean = sanitize_text(title)
     if not clean:
         return title
 
-    print(f"\n ┌─ TITLE PARAPHRASE [{lang}] {'─'*40}")
+    print(f"\n ┌─ TITLE PARAPHRASE {'─'*45}")
     print(f" │ Original : \"{clean}\"")
     print(f" │ {'─'*60}")
 
@@ -514,10 +444,14 @@ def paraphrase_title(title: str, lang: str = "fr") -> str:
         temp = round(0.68 + attempt * 0.06, 2)
         print(f" │ Attempt {attempt+1} (temp={temp}):")
 
-        prompt = PROMPTS[lang]["title"].format(t=clean)
+        prompt = (
+            f"Rewrite this job title professionally using different words. "
+            f"Output ONLY the rewritten title, nothing else. "
+            f"Keep it between 4 and 12 words.\n\nJob title: {clean}"
+        )
 
-        raw    = mistral_generate(prompt, max_tokens=60, temperature=temp)
-        result = clean_output(raw, lang).split("\n")[0].strip().strip('"').strip("'")
+        raw    = mistral_generate(prompt, max_tokens=50, temperature=temp)
+        result = clean_output(raw).split("\n")[0].strip().strip('"').strip("'")
 
         wc     = len(result.split()) if result else 0
         sim    = similarity_score(clean, result) if result else 0.0
@@ -526,12 +460,12 @@ def paraphrase_title(title: str, lang: str = "fr") -> str:
         print(f" │    Output  : \"{result}\"")
         print(f" │    Words   : {wc} | Similarity: {sim:.3f} | Duplicate: {'Yes ⚠️' if is_dup else 'No'}")
 
-        valid = bool(result) and 2 <= wc <= 14 and sim >= 0.55 and not is_dup
+        valid = bool(result) and 4 <= wc <= 14 and sim >= 0.55 and not is_dup
 
         if not valid:
             reasons = []
             if not result:  reasons.append("empty output")
-            if wc < 2:      reasons.append(f"too short ({wc} words, min=2)")
+            if wc < 4:      reasons.append(f"too short ({wc} words, min=4)")
             if wc > 14:     reasons.append(f"too long ({wc} words, max=14)")
             if sim < 0.55:  reasons.append(f"sim={sim:.3f} < 0.55")
             if is_dup:      reasons.append("identical to original")
@@ -558,10 +492,9 @@ def paraphrase_title(title: str, lang: str = "fr") -> str:
         return clean
 
 
-def paraphrase_description(text: str, lang: str = "fr") -> str:
+def paraphrase_description(text: str) -> str:
     if not ENABLE_PARAPHRASE:
         return text
-    lang  = _norm_lang(lang)
     clean = sanitize_text(text)
     if not clean:
         return text
@@ -570,7 +503,7 @@ def paraphrase_description(text: str, lang: str = "fr") -> str:
     rewritten   = []
     success_count = 0
 
-    print(f"\n ┌─ DESCRIPTION PARAPHRASE [{lang}] ({len(paragraphs)} paragraphs) {'─'*20}")
+    print(f"\n ┌─ DESCRIPTION PARAPHRASE ({len(paragraphs)} paragraphs) {'─'*25}")
 
     for i, para in enumerate(paragraphs):
         orig_wc = len(para.split())
@@ -580,7 +513,13 @@ def paraphrase_description(text: str, lang: str = "fr") -> str:
         _print_wrapped(para, prefix=" │ │    ")
         print(f" │ │ {'─'*60}")
 
-        prompt = PROMPTS[lang]["desc"].format(t=para)
+        prompt = (
+            f"Rewrite this job description paragraph professionally. "
+            f"Keep ALL facts, requirements, and responsibilities. "
+            f"Use different sentence structure and vocabulary. "
+            f"Output ONLY the rewritten paragraph — no labels, no explanation.\n\n"
+            f"Original:\n{para}"
+        )
 
         best_result = None
         best_sim    = 0.0
@@ -591,7 +530,7 @@ def paraphrase_description(text: str, lang: str = "fr") -> str:
             print(f" │ │ Attempt {attempt+1}/3 (temp={temp}):")
 
             raw    = mistral_generate(prompt, max_tokens=500, temperature=temp)
-            result = clean_output(raw, lang).strip()
+            result = clean_output(raw).strip()
 
             rw  = len(result.split()) if result else 0
             sim = similarity_score(para, result) if result and rw >= 5 else 0.0
@@ -643,24 +582,27 @@ def paraphrase_description(text: str, lang: str = "fr") -> str:
     return "\n\n".join(rewritten)
 
 
-def paraphrase_company(text: str, lang: str = "fr") -> str:
+def paraphrase_company(text: str) -> str:
     if not ENABLE_PARAPHRASE:
         return text
-    lang  = _norm_lang(lang)
     clean = sanitize_text(text)
     if not clean:
         return text
 
-    print(f"\n ┌─ COMPANY PARAPHRASE [{lang}] {'─'*38}")
+    print(f"\n ┌─ COMPANY PARAPHRASE {'─'*43}")
     orig_wc = len(clean.split())
     print(f" │ Original ({orig_wc} words):")
     _print_wrapped(clean, prefix=" │    ")
     print(f" │ {'─'*60}")
 
-    prompt = PROMPTS[lang]["co"].format(t=clean)
+    prompt = (
+        f"Rewrite this company description professionally. "
+        f"Preserve all facts. Use different wording. "
+        f"Output ONLY the rewritten description.\n\nOriginal:\n{clean}"
+    )
 
     raw    = mistral_generate(prompt, max_tokens=600, temperature=0.68)
-    result = clean_output(raw, lang)
+    result = clean_output(raw)
     rw     = len(result.split()) if result else 0
     sim    = similarity_score(clean, result) if result and rw >= 10 else 0.0
 
@@ -681,22 +623,25 @@ def paraphrase_company(text: str, lang: str = "fr") -> str:
         return clean
 
 
-def paraphrase_tagline(text: str, lang: str = "fr") -> str:
+def paraphrase_tagline(text: str) -> str:
     if not ENABLE_PARAPHRASE:
         return text
-    lang  = _norm_lang(lang)
     clean = sanitize_text(text[:300])
     if not clean:
         return text
 
-    print(f"\n ┌─ TAGLINE PARAPHRASE [{lang}] {'─'*38}")
+    print(f"\n ┌─ TAGLINE PARAPHRASE {'─'*43}")
     print(f" │ Original : \"{clean}\"")
     print(f" │ {'─'*60}")
 
-    prompt = PROMPTS[lang]["tag"].format(t=clean)
+    prompt = (
+        f"Rewrite this company tagline as a crisp, professional phrase. "
+        f"Output ONLY the rewritten tagline (5–12 words). No explanation.\n\n"
+        f"Original: {clean}"
+    )
 
-    raw    = mistral_generate(prompt, max_tokens=45, temperature=0.75)
-    result = clean_output(raw, lang).split("\n")[0].strip().strip('"').strip("'")
+    raw    = mistral_generate(prompt, max_tokens=35, temperature=0.75)
+    result = clean_output(raw).split("\n")[0].strip().strip('"').strip("'")
     wc     = len(result.split()) if result else 0
 
     print(f" │ Paraphrased : \"{result}\"")
@@ -718,14 +663,54 @@ def paraphrase_tagline(text: str, lang: str = "fr") -> str:
         return clean
 
 # =============================================================================
-#  DUPLICATE TRACKER  (extra columns, string-safe I/O)
+#  DUPLICATE TRACKER  (now also stores the FULL job details)
 # =============================================================================
 
-TRACKER_COLUMNS = [
-    "Job ID", "Job URL", "Job Title", "Company Name",
-    "Status", "Timestamp", "WP ID",
-    "Short Description", "Location", "Job Type", "Job Site URL",
+# Bookkeeping columns
+_TRACKER_META = ["Job ID", "Status", "Timestamp", "WP ID", "Job Site URL"]
+
+# The 22 standard job columns -> job-dict keys (same order as the Excel/Sheet)
+TRACKER_JOB_FIELDS = [
+    ("Job Title", "jobTitle"), ("Job Type", "jobType"),
+    ("Job Qualifications", "jobQualifications"), ("Job Experience", "jobExperience"),
+    ("Job Location", "jobLocation"), ("Job Field", "jobField"),
+    ("Date Posted", "datePosted"), ("Deadline", "deadline"),
+    ("Job Description", "jobDescription"), ("Application", "application"),
+    ("Company URL", "companyUrl"), ("Company Name", "companyName"),
+    ("Company Logo", "companyLogo"), ("Company Industry", "companyIndustry"),
+    ("Company Founded", "companyFounded"), ("Company Type", "companyType"),
+    ("Company Website", "companyWebsite"), ("Company Address", "companyAddress"),
+    ("Company Details", "companyDetails"), ("Job URL", "jobUrl"),
+    ("Estimated Deadline", "estimatedDeadline"), ("Salary Range", "salaryRange"),
 ]
+_TRACKER_URL_COLS = {"Application", "Company URL", "Company Logo",
+                     "Company Website", "Job URL"}
+
+# Extra audit columns (original, un-paraphrased text etc.)
+_TRACKER_EXTRA = [
+    ("Original Title", "originalTitle"),
+    ("Original Description", "originalDesc"),
+    ("Apply Method", "_apply_method"),
+    ("Language", "_lang"),
+]
+
+TRACKER_COLUMNS = (
+    _TRACKER_META
+    + [c for c, _ in TRACKER_JOB_FIELDS]
+    + [c for c, _ in _TRACKER_EXTRA]
+    + ["Short Description"]
+)
+
+def _job_to_tracker_fields(job: dict) -> dict:
+    """Map a scraped job dict to tracker columns. Descriptions are NOT truncated."""
+    out = {}
+    for col, key in TRACKER_JOB_FIELDS + _TRACKER_EXTRA:
+        val = job.get(key, "")
+        out[col] = sanitize_text(val, is_url=(col in _TRACKER_URL_COLS))
+    out["Short Description"] = make_short_description(job.get("jobDescription", ""))
+    if not out.get("Date Posted"):
+        out["Date Posted"] = datetime.now().strftime("%Y-%m-%d")
+    return out
 
 def _read_tracker() -> pd.DataFrame:
     """Read tracker as strings so mixed/new columns never cause dtype errors."""
@@ -733,6 +718,11 @@ def _read_tracker() -> pd.DataFrame:
     for col in TRACKER_COLUMNS:
         if col not in df.columns:
             df[col] = ""
+    # Migrate legacy columns from the old tracker layout
+    if "Location" in df.columns:
+        empty = df["Job Location"] == ""
+        df.loc[empty, "Job Location"] = df.loc[empty, "Location"]
+        df = df.drop(columns=["Location"])
     return df[TRACKER_COLUMNS + [c for c in df.columns if c not in TRACKER_COLUMNS]]
 
 def _init_tracker():
@@ -765,7 +755,8 @@ def _upsert_row(job_id: str, updates: dict):
         row["Timestamp"] = datetime.now().isoformat()
         row.update({k: ("" if v is None else str(v)) for k, v in updates.items() if k in row})
         df = pd.concat([df, pd.DataFrame([row])], ignore_index=True)
-    df.to_csv(PROCESSED_IDS_FILE, index=False)
+    # pandas quotes fields containing newlines/commas automatically
+    df.to_csv(PROCESSED_IDS_FILE, index=False, encoding="utf-8")
 
 def make_job_id(job_url: str, title: str = "", company: str = "", idx: int = 0) -> str:
     if job_url:
@@ -809,17 +800,19 @@ def mark_posted(job_id, wp_id, wp_url, job: dict | None = None):
         "Job Site URL": wp_url or "",
     }
     if job:
-        updates.update({
-            "Short Description": make_short_description(job.get("jobDescription", "")),
-            "Location":          sanitize_text(job.get("jobLocation", "")),
-            "Job Type":          _pretty_job_type(job.get("jobType", "")),
-        })
+        updates.update(_job_to_tracker_fields(job))      # full details
+        updates["Job Type"] = _pretty_job_type(job.get("jobType", ""))
     _upsert_row(job_id, updates)
 
-def mark_failed(job_id, reason):
-    _upsert_row(job_id, {"Status": f"failed|{reason}"})
+def mark_failed(job_id, reason, job: dict | None = None):
+    updates = {"Status": f"failed|{reason}"}
+    if job:
+        updates.update(_job_to_tracker_fields(job))      # keep details of failed jobs too
+    _upsert_row(job_id, updates)
 
 # ── Immediate tracker sync to the repo (GitHub Actions only) ────────────────
+# Without this, the CSV only reaches the repo after the whole run finishes.
+# With it, the CSV is committed + pushed right after every posted job.
 GIT_PUSH_TRACKER = os.environ.get("GITHUB_ACTIONS", "").lower() == "true"
 
 def _git(*args, timeout: int = 60):
@@ -839,6 +832,7 @@ def push_tracker_now(message: str):
             return  # nothing changed
         _git("commit", "-m", f"{message} [skip ci]")
         for attempt in range(4):
+            # Rebase first so pushes from other workflows (e.g. Algeria) don't reject ours
             _git("pull", "--rebase", "--autostash")
             push = _git("push")
             if push.returncode == 0:
@@ -871,15 +865,13 @@ def is_career_url(url: str) -> bool:
         "career","jobs","apply","vacanci","recruit","opening",
         "hiring","work-with","join-us","join_us","opportunities",
         "current-opening","job-listing","positions",
-        # French
-        "carriere","carrière","emploi","offres","recrutement","postuler","rejoignez",
     ])
 
 def is_contact_url(url: str) -> bool:
     l = url.lower()
     return any(k in l for k in [
         "contact","about","reach","get-in","enquir","support",
-        "about-us","about_us","nous-contacter","contactez",
+        "about-us","about_us",
     ])
 
 def is_about_url(url: str) -> bool:
@@ -887,8 +879,6 @@ def is_about_url(url: str) -> bool:
     return any(k in l for k in [
         "about","who-we-are","our-story","company","our-team",
         "overview","mission","vision",
-        # French
-        "a-propos","apropos","qui-sommes","notre-histoire","presentation","présentation","entreprise","societe","société",
     ])
 
 def make_absolute(href: str, root_url: str) -> str:
@@ -930,7 +920,7 @@ def _strip_li_tracking(url: str) -> str:
 def _title_similarity(a: str, b: str) -> float:
     if not a or not b: return 0.0
     def tokens(s):
-        return set(re.sub(r"[^a-z0-9àâçéèêëîïôûùüÿœ ]", " ", s.lower()).split())
+        return set(re.sub(r"[^a-z0-9 ]", " ", s.lower()).split())
     ta, tb = tokens(a), tokens(b)
     if not ta or not tb: return 0.0
     return len(ta & tb) / max(len(ta), len(tb))
@@ -982,7 +972,7 @@ def fetch_page(url: str, follow_redirects: bool = True, retries: int = 3) -> str
     return None
 
 # =============================================================================
-#  DATE HELPERS  (EN + FR)
+#  DATE HELPERS
 # =============================================================================
 
 def normalise_date_text(text: str) -> str:
@@ -1020,28 +1010,15 @@ def resolve_posted_date(raw: str) -> str:
 
 def try_parse_date(s: str) -> datetime | None:
     if not s: return None
-    s = s.strip()
-    # Numeric day-first formats first (French convention), then ISO / English
-    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y",
-                "%d.%m.%Y", "%d/%m/%y", "%d-%m-%y", "%B %d, %Y", "%d %B %Y"):
-        try: return datetime.strptime(s, fmt)
+    for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%d", "%B %d, %Y", "%d %B %Y"):
+        try: return datetime.strptime(s.strip(), fmt)
         except Exception: pass
     try: return datetime.fromisoformat(s)
     except Exception: pass
-    # French: "15 janvier 2026", "1er février 2026"
-    m = re.match(r"(\d{1,2})(?:er)?\s+([A-Za-zéûèô]+)\s+(\d{4})", s, re.I)
-    if m:
-        mon = FR_MONTHS.get(m.group(2).lower())
-        if mon:
-            try: return datetime(int(m.group(3)), mon, int(m.group(1)))
-            except ValueError: pass
-    # English abbreviations: "15 Jan 2026"
     m = re.match(r"(\d{1,2})\s+([A-Za-z]+)\s+(\d{4})", s)
     if m:
         mon = MONTH_MAP.get(m.group(2)[:3].lower())
-        if mon is not None:
-            try: return datetime(int(m.group(3)), mon+1, int(m.group(1)))
-            except ValueError: pass
+        if mon is not None: return datetime(int(m.group(3)), mon+1, int(m.group(1)))
     return None
 
 def parse_deadline(soup: BeautifulSoup) -> str:
@@ -1056,11 +1033,6 @@ def parse_deadline(soup: BeautifulSoup) -> str:
         r"deadline[:\s]+(\d{1,2}[\/\-]\d{1,2}[\/\-]\d{2,4})",
         r"closing\s+date[:\s]+([A-Za-z]+\s+\d{1,2},?\s+\d{4})",
         r"closing\s+date[:\s]+(\d{1,2}\s+[A-Za-z]+\s+\d{4})",
-        # French
-        r"date\s+limite(?:\s+de\s+(?:candidature|d[ée]p[ôo]t)s?)?\s*[:\-]?\s*(\d{1,2}(?:er)?\s+[A-Za-zéûèô]+\s+\d{4})",
-        r"date\s+de\s+cl[ôo]ture\s*[:\-]?\s*(\d{1,2}(?:er)?\s+[A-Za-zéûèô]+\s+\d{4})",
-        r"avant\s+le\s+(\d{1,2}(?:er)?\s+[A-Za-zéûèô]+\s+\d{4})",
-        r"(?:date\s+limite|d[ée]lai|cl[ôo]ture)[^\d]{0,30}(\d{1,2}[\/\-\.]\d{1,2}[\/\-\.]\d{2,4})",
     ]
     now = datetime.now()
     for p in patterns:
@@ -1093,11 +1065,10 @@ def estimate_deadline_from_posted(posted_text: str) -> str:
 def clean_description(raw: str) -> str:
     if not raw: return ""
     text = raw.replace("\u00a0"," ").replace("\u200b","").replace("\r\n","\n").replace("\r","\n")
-    # Split glued words — accent-aware so "développeurExpérience" splits correctly
-    text = re.sub(r"([a-zàâçéèêëîïôûùüÿœ])([A-ZÀÂÇÉÈÊËÎÏÔÛÙÜŸŒ])", r"\1 \2", text)
-    text = re.sub(r"(\d)([A-Za-zÀ-ÿ])", r"\1 \2", text)
-    text = re.sub(r"([A-Za-zÀ-ÿ])(\d)", r"\1 \2", text)
-    text = re.sub(r"([.,:;!?])([A-Za-zÀ-ÿ0-9])", r"\1 \2", text)
+    text = re.sub(r"([a-z])([A-Z])", r"\1 \2", text)
+    text = re.sub(r"(\d)([A-Za-z])", r"\1 \2", text)
+    text = re.sub(r"([A-Za-z])(\d)", r"\1 \2", text)
+    text = re.sub(r"([.,:;!?])([A-Za-z0-9])", r"\1 \2", text)
     text = re.sub(r"\s*[•·▪◦]\s*", "\n• ", text)
     text = re.sub(r"\n\s*[-–—]\s+", "\n• ", text)
     paragraphs = re.split(r"\n{2,}", text)
@@ -1107,24 +1078,22 @@ def clean_description(raw: str) -> str:
         out = []
         for line in lines:
             if (not re.search(r"[.!?:;,]$", line)
-                    and not re.match(r"^[A-ZÀ-Ý\s]{3,30}$", line)
+                    and not re.match(r"^[A-Z\s]{3,30}$", line)
                     and len(line) > 8
                     and not re.match(r"^[•\-–]", line)
-                    and not re.match(r"^\w+\s?:$", line)):
+                    and not re.match(r"^\w+:$", line)):
                 line += "."
             out.append(line)
         cleaned.append("\n".join(out))
     return re.sub(r" {2,}", " ", "\n\n".join(p for p in cleaned if p.strip())).strip()
 
-# Known TLDs used to correctly truncate email domains
-# ("hr@company.comtak" → "hr@company.com")
+# v7: known TLDs used to correctly truncate email domains, fixing cases like
+# "hr.ksa@mammoet.comtak" → "hr.ksa@mammoet.com"
 COMMON_EMAIL_TLDS = [
     "com","net","org","gov","edu","info","biz","co",
     "sa","ae","uk","us","in","eg","jo","qa","kw","bh","om","ye","iq","lb","sy",
     "ma","tn","dz","ly","sd","mu","mr","pk","tr","de","fr","it","es","nl","ch",
-    "io","app","tech","online","store","site","me","name","mobi",
-    # West / Central Africa & francophone
-    "bf","ci","sn","ml","ne","tg","bj","gh","cm","ga","gn","cd","cg","mg","be","lu","ng",
+    "io","app","tech","online","store","site","me","name","mobi","bf",
 ]
 _TLD_RE_PART = "|".join(sorted(set(COMMON_EMAIL_TLDS), key=len, reverse=True))
 
@@ -1151,6 +1120,8 @@ def clean_email(raw: str) -> str:
     elif ".uk" in domain:
         domain = re.sub(r"\.uk.*", ".uk", domain, flags=re.I)
     else:
+        # v7: truncate right after the first recognized TLD so trailing junk
+        # (e.g. "comtak" from "mammoet.comtak") is correctly removed.
         m = re.search(rf"^([a-z0-9.\-]+\.(?:{_TLD_RE_PART}))(?:[a-z0-9].*)?$", domain, re.I)
         if m:
             domain = m.group(1)
@@ -1164,6 +1135,7 @@ def clean_email(raw: str) -> str:
 def clean_application_link(raw: str) -> str:
     if not raw: return ""
     raw = raw.strip()
+    # ── Block LinkedIn URLs in application links ──────────────────────────────
     if is_linkedin_url(raw):
         log.info(f"Blanking LinkedIn application URL: {raw}")
         return ""
@@ -1193,9 +1165,9 @@ def is_placeholder_logo(url: str) -> bool:
     if not url: return True
     l = url.lower()
     return any(k in l for k in [
-        "ghost", "placeholder",
-        "static.licdn.com/aero-v1/sc/h/",          # (comma was missing in the original)
+        "ghost", "placeholder", "static.licdn.com/aero-v1/sc/h/"
         "9c8pery4andzj6ohjkjp54ms4", "default-company-logo",
+        # v7: LinkedIn login-wall favicon
         "static.licdn.com/scds/common/u/images/logos/favicons",
         "favicon",
     ])
@@ -1233,11 +1205,11 @@ def scan_page_for_email(soup: BeautifulSoup, raw_html: str = "") -> str:
     if body: return body
     if raw_html:
         obs = re.findall(
-            r"[a-zA-Z0-9._%+\-]+\s*[\[\(]?\s*(?:at|arobase)\s*[\]\)]?\s*[a-zA-Z0-9.\-]+"
-            r"\s*[\[\(]?\s*(?:dot|point)\s*[\]\)]?\s*[a-zA-Z]{2,}", raw_html, re.I)
+            r"[a-zA-Z0-9._%+\-]+\s*[\[\(]?\s*at\s*[\]\)]?\s*[a-zA-Z0-9.\-]+"
+            r"\s*[\[\(]?\s*dot\s*[\]\)]?\s*[a-zA-Z]{2,}", raw_html, re.I)
         if obs:
-            norm = re.sub(r"\s*[\[\(]?\s*(?:at|arobase)\s*[\]\)]?\s*", "@", obs[0], flags=re.I)
-            norm = re.sub(r"\s*[\[\(]?\s*(?:dot|point)\s*[\]\)]?\s*", ".", norm, flags=re.I)
+            norm = re.sub(r"\s*[\[\(]?\s*at\s*[\]\)]?\s*", "@", obs[0], flags=re.I)
+            norm = re.sub(r"\s*[\[\(]?\s*dot\s*[\]\)]?\s*", ".", norm, flags=re.I)
             norm = re.sub(r"\s+", "", norm).lower()
             if "@" in norm and not FAKE_LOCAL_RE.match(norm.split("@")[0]): return norm
         found = extract_email_from_text(raw_html)
@@ -1276,7 +1248,7 @@ def follow_linkedin_apply_button(soup: BeautifulSoup, job_url: str) -> str:
             if r and not is_bad_url(r): return r
     for tag in soup.find_all("a", href=True):
         href = tag["href"]; text = tag.get_text().lower()
-        if ("apply" in text or "postuler" in text or "/apply" in href) and "linkedin.com" not in href:
+        if ("apply" in text or "/apply" in href) and "linkedin.com" not in href:
             if href.startswith("http") and not is_bad_url(href): return href
     return ""
 
@@ -1429,8 +1401,7 @@ def extract_company_from_job_page(html: str, soup: BeautifulSoup) -> dict:
         if not result.get("company_industry") and re.search(
                 r"technology|consulting|financial|healthcare|education|"
                 r"manufacturing|retail|media|energy|real estate|"
-                r"construction|automotive|telecom|pharmaceutical|"
-                r"mining|agriculture|non-profit|nonprofit", text, re.I):
+                r"construction|automotive|telecom|pharmaceutical", text, re.I):
             result["company_industry"] = text
 
     for script in soup.find_all("script"):
@@ -1463,14 +1434,15 @@ def extract_company_from_job_page(html: str, soup: BeautifulSoup) -> dict:
     return result
 
 # =============================================================================
-#  COMPANY-WEBSITE LOGO HUNTER
+#  v6: COMPANY-WEBSITE LOGO HUNTER
 # =============================================================================
 
 def _extract_logo_from_soup(soup: BeautifulSoup, base_url: str) -> str:
     """
     Search a single page's soup for the best candidate company logo.
-    Priority: JSON-LD Organization.logo > <img> tagged 'logo' in header/nav >
-              og:image > apple-touch-icon > favicon.
+    Priority: JSON-LD Organization.logo > og:image (if logo-like) >
+              <link rel=icon/apple-touch-icon> (high-res) >
+              <img> with 'logo' in class/id/alt/src in header/nav/footer.
     """
     # 1. JSON-LD organization logo
     for raw in re.findall(
@@ -1500,7 +1472,7 @@ def _extract_logo_from_soup(soup: BeautifulSoup, base_url: str) -> str:
                 cand = clean_logo_url(ologo.get("url", ""))
                 if cand: return cand
 
-    # 2. <img> elements explicitly tagged as logo, scoped to header/nav first
+    # 2. <img> elements explicitly tagged as logo, scoped to header/nav/footer first
     LOGO_IMG_RE = re.compile(r"logo", re.I)
     scopes = []
     for sel in ["header", "nav", ".header", "#header", ".navbar", ".site-header"]:
@@ -1518,10 +1490,12 @@ def _extract_logo_from_soup(soup: BeautifulSoup, base_url: str) -> str:
                 src = (img.get("src") or img.get("data-src") or
                        img.get("data-lazy-src") or img.get("data-original") or "")
                 src = clean_logo_url(make_absolute(src, base_url) if src and not src.startswith("http") else src)
-                if src and not is_placeholder_logo(src):
-                    return src
+                if src and not is_placeholder_logo(src) and not src.lower().endswith((".svg",)) or \
+                   (src and src.lower().endswith(".svg")):
+                    if src:
+                        return src
 
-    # 3. og:image / twitter:image meta tags
+    # 3. og:image / twitter:image meta tags (often the logo or a brand image)
     for prop in ["og:image", "og:image:secure_url", "twitter:image", "twitter:image:src"]:
         tag = soup.find("meta", attrs={"property": prop}) or soup.find("meta", attrs={"name": prop})
         if tag:
@@ -1531,7 +1505,7 @@ def _extract_logo_from_soup(soup: BeautifulSoup, base_url: str) -> str:
                 if cand and not is_placeholder_logo(cand):
                     return cand
 
-    # 4. apple-touch-icon
+    # 4. apple-touch-icon (usually high-res square brand mark)
     for rel in ["apple-touch-icon", "apple-touch-icon-precomposed"]:
         link = soup.find("link", rel=lambda r: r and rel in [x.lower() for x in (r if isinstance(r, list) else [r])])
         if link:
@@ -1555,7 +1529,8 @@ def _extract_logo_from_soup(soup: BeautifulSoup, base_url: str) -> str:
 def get_company_website_logo(website_url: str, about_url: str = "") -> str:
     """
     Visit the company's own website (homepage, then about page) to find a
-    proper, non-placeholder logo.
+    proper, non-placeholder logo. Used as a fallback / override whenever
+    LinkedIn's logo is missing or looks like a ghost/placeholder image.
     """
     if not website_url or should_skip_crawl(website_url):
         return ""
@@ -1590,119 +1565,28 @@ def get_company_website_logo(website_url: str, about_url: str = "") -> str:
     return ""
 
 # =============================================================================
-#  SHARED ENRICHMENT PATTERNS (Burkina Faso / francophone West Africa)
-# =============================================================================
-
-PHONE_PATTERNS = [
-    r"\+\s*226[\d\s\-().]{8,16}\d",             # +226 XX XX XX XX
-    r"\b(?:00\s*226)[\d\s\-().]{8,16}\d",       # 00226 ...
-    r"\b\d{2}[\s.\-]\d{2}[\s.\-]\d{2}[\s.\-]\d{2}\b",   # local 8-digit format
-    r"\+\d[\d\s\-().]{7,18}\d",                 # any international number
-]
-
-ADDRESS_RE = re.compile(
-    r"(?:\d+|\b01\s*BP|\bBP)[\w\s,.\-]{5,120}"
-    r"(?:rue|avenue|av\.|boulevard|bd\b|secteur|quartier|zone|immeuble|"
-    r"street|road|building|floor|tower|"
-    r"ouagadougou|bobo[- ]dioulasso|koudougou|banfora|ouahigouya|kaya|"
-    r"tenkodogo|dori|fada|abidjan|dakar|bamako|niamey|lomé|lome|cotonou|accra)",
-    re.I)
-
-CAREER_TEXT_RE = re.compile(
-    r"career|job|vacanc|opportunit|recruit|hiring|join\s*us|work\s*with\s*us|"
-    r"open\s*positions?|current\s*openings?|we['’]?re\s+hiring|"
-    r"carri[eè]re|emploi|recrutement|offres?\b|postes?\b|nous\s+rejoindre|rejoignez", re.I)
-
-APPLY_TEXT_RE = re.compile(
-    r"apply\s*now|apply\s*online|apply\s*for\s+this|apply\s*here|"
-    r"submit\s*(your\s*)?(application|cv|resume)|send\s*(cv|resume|application)|"
-    r"click\s*to\s*apply|start\s*application|"
-    r"postuler|candidater|envoyer\s+(votre\s+)?(cv|candidature)|soumettre", re.I)
-
-APPLY_CLASS_RE = re.compile(
-    r"apply|btn[-_]?apply|cta[-_]?apply|job[-_]?apply|application[-_]?btn|postuler|candidat", re.I)
-
-
-def _find_phone(full_text: str) -> str:
-    for pat in PHONE_PATTERNS:
-        ph_m = re.search(pat, full_text)
-        if ph_m:
-            candidate = ph_m.group(0).strip()
-            digits    = re.sub(r"\D", "", candidate)
-            if 7 <= len(digits) <= 15:
-                return candidate
-    return ""
-
-
-def _find_address(soup: BeautifulSoup, full_text: str) -> str:
-    for el in soup.select(
-        "[itemprop='address'],[itemprop='streetAddress'],"
-        "[itemtype*='PostalAddress']"
-    ):
-        t = el.get_text(separator=", ", strip=True)
-        if len(t) > 10:
-            return t[:250]
-    addr_m = ADDRESS_RE.search(full_text)
-    if addr_m:
-        return addr_m.group(0).strip()[:250]
-    return ""
-
-
-def _find_socials(soup: BeautifulSoup) -> str:
-    socials = []
-    for a in soup.find_all("a", href=True):
-        href = a["href"].lower()
-        for platform in ["twitter.com","x.com","facebook.com","instagram.com",
-                         "linkedin.com","youtube.com","tiktok.com"]:
-            if platform in href and a["href"] not in socials:
-                socials.append(a["href"]); break
-    return ", ".join(socials[:5])
-
-
-def _find_industry(soup: BeautifulSoup, full_text: str) -> str:
-    meta_kw = ""
-    kw_tag = soup.find("meta", attrs={"name": "keywords"})
-    if kw_tag: meta_kw = kw_tag.get("content", "")
-    combined = (meta_kw + " " + full_text[:1500]).lower()
-    for label, keywords in INDUSTRY_KEYWORDS:
-        if any(k in combined for k in keywords):
-            return label
-    return ""
-
-
-def _find_about(soup: BeautifulSoup) -> str:
-    og = (soup.find("meta", property="og:description") or
-          soup.find("meta", attrs={"name": "description"}))
-    if og:
-        desc = og.get("content", "").strip()
-        if len(desc) > 40:
-            return desc[:600]
-    for p in soup.find_all("p"):
-        t = p.get_text(strip=True)
-        if len(t) > 80:
-            return t[:600]
-    return ""
-
-
-def _find_founded(full_text: str) -> str:
-    fy = re.search(
-        r"(?:founded|established|incorporated|since|est\.?|fondée?|créée?|depuis|"
-        r"création|fondation)\s*(?:en|in)?\s*[:\-]?\s*((?:19|20)\d{2})",
-        full_text, re.I)
-    return fy.group(1) if fy else ""
-
-# =============================================================================
-#  DEEP COMPANY WEBSITE CRAWLER — apply URL + email + enrichment
+#  v6: DEEP COMPANY WEBSITE CRAWLER — apply URL + email + enrichment
 # =============================================================================
 
 def crawl_company_website_deep(website_url: str, job_title: str) -> dict:
     """
-    Multi-layer apply-URL hunter + company enrichment:
+    Multi-layer apply-URL hunter + company enrichment (v6):
       1. Fetch company home page
       2. Discover careers/jobs page via link text + URL patterns + HEAD probes
       3. Fuzzy-match job title in anchor text AND surrounding context
       4. Find the real Apply button; follow ATS redirect chains; detect mailto:
-      5. ALWAYS harvest logo, about, address, founded, industry, phone, socials
+      5. ALWAYS additionally harvest: logo, about/description, address,
+         founded year, industry, phone, social links — from home, about,
+         contact, and careers pages — regardless of whether an apply URL
+         was found, so missing company fields can be filled in.
+      6. Fall back gracefully at each layer.
+
+    Returns: {
+        "apply_url": str, "email": str, "method": str,
+        "logo": str, "about": str, "address": str, "founded": str,
+        "industry": str, "phone": str, "social_links": str,
+        "about_url": str, "careers_url": str,
+    }
     """
     result = {
         "apply_url": "", "email": "", "method": "",
@@ -1739,41 +1623,90 @@ def crawl_company_website_deep(website_url: str, job_title: str) -> dict:
             out.append((href, tag.get_text(strip=True).lower()))
         return out
 
-    def _probe(paths: list) -> str:
-        for path in paths:
-            if time.time() > deadline: break
-            candidate = root + path
-            try:
-                r = requests.head(candidate, headers=_next_headers(),
-                                  timeout=6, allow_redirects=True)
-                if r.status_code == 200:
-                    return candidate
-            except Exception:
-                pass
-        return ""
-
     def _harvest_enrichment(soup: BeautifulSoup, html: str, page_url: str):
+        """Pull logo/about/address/founded/industry/phone/social from a page."""
         full_text = soup.get_text(" ", strip=True)
 
         if not result["logo"]:
             logo = _extract_logo_from_soup(soup, page_url)
             if logo and not is_placeholder_logo(logo):
                 result["logo"] = logo
+
         if not result["email"]:
             em = scan_page_for_email(soup, html)
             if em: result["email"] = em
+
         if not result["phone"]:
-            result["phone"] = _find_phone(full_text)
+            ph_patterns = [
+                r"\+\d[\d\s\-().]{7,18}\d",
+                r"\b0\d[\d\s\-().]{6,14}\d",
+                r"\(\d{2,4}\)\s*\d{3,4}[\s\-]\d{3,4}",
+            ]
+            for pat in ph_patterns:
+                ph_m = re.search(pat, full_text)
+                if ph_m:
+                    candidate = ph_m.group(0).strip()
+                    digits    = re.sub(r"\D", "", candidate)
+                    if 7 <= len(digits) <= 15:
+                        result["phone"] = candidate; break
+
         if not result["address"]:
-            result["address"] = _find_address(soup, full_text)
+            for el in soup.select(
+                "[itemprop='address'],[itemprop='streetAddress'],"
+                "[itemtype*='PostalAddress']"
+            ):
+                t = el.get_text(separator=", ", strip=True)
+                if len(t) > 10:
+                    result["address"] = t[:250]; break
+            if not result["address"]:
+                addr_m = re.search(
+                    r"\d+[\w\s,.\-]{5,120}"
+                    r"(?:street|st\b|avenue|ave\b|road|rd\b|boulevard|blvd|"
+                    r"lane|ln\b|drive|dr\b|way\b|close|court|building|floor|"
+                    r"suite|tower|plaza|district|zone|p\.?\s*o\.?\s*box|"
+                    r"burkina\ faso|ouagadougou|bobo-dioulasso|koudougou|burkina faso)",
+                    full_text, re.I)
+                if addr_m:
+                    result["address"] = addr_m.group(0).strip()[:250]
+
         if not result["founded"]:
-            result["founded"] = _find_founded(full_text)
+            fy = re.search(
+                r"(?:founded|established|incorporated|since|est\.?)\s*[:\-]?\s*((?:19|20)\d{2})",
+                full_text, re.I)
+            if fy: result["founded"] = fy.group(1)
+
         if not result["about"]:
-            result["about"] = _find_about(soup)
+            og = (soup.find("meta", property="og:description") or
+                  soup.find("meta", attrs={"name": "description"}))
+            if og:
+                desc = og.get("content", "").strip()
+                if len(desc) > 40:
+                    result["about"] = desc[:600]
+            if not result["about"]:
+                for p in soup.find_all("p"):
+                    t = p.get_text(strip=True)
+                    if len(t) > 80:
+                        result["about"] = t[:600]; break
+
         if not result["industry"]:
-            result["industry"] = _find_industry(soup, full_text)
+            meta_kw = ""
+            kw_tag = soup.find("meta", attrs={"name": "keywords"})
+            if kw_tag: meta_kw = kw_tag.get("content", "")
+            combined_for_industry = (meta_kw + " " + full_text[:1500]).lower()
+            for label, keywords in INDUSTRY_KEYWORDS:
+                if any(k in combined_for_industry for k in keywords):
+                    result["industry"] = label; break
+
         if not result["social_links"]:
-            result["social_links"] = _find_socials(soup)
+            socials = []
+            for a in soup.find_all("a", href=True):
+                href = a["href"].lower()
+                for platform in ["twitter.com","x.com","facebook.com","instagram.com",
+                                  "linkedin.com","youtube.com","tiktok.com"]:
+                    if platform in href and a["href"] not in socials:
+                        socials.append(a["href"]); break
+            if socials:
+                result["social_links"] = ", ".join(socials[:5])
 
     # STEP 1 — Home page
     home_html, home_soup = _get(root)
@@ -1783,13 +1716,18 @@ def crawl_company_website_deep(website_url: str, job_title: str) -> dict:
 
     home_links = _same_domain_links(home_soup, root)
 
+    # Harvest enrichment data from homepage + footer immediately
     footer = (home_soup.find("footer") or
               home_soup.select_one("#footer,.footer,[class*='footer']"))
     if footer:
         _harvest_enrichment(BeautifulSoup(str(footer), "html.parser"), str(footer), root)
     _harvest_enrichment(home_soup, home_html, root)
 
-    # STEP 2 — Careers page
+    # STEP 2 — Find the careers page
+    CAREER_TEXT_RE = re.compile(
+        r"career|job|vacanc|opportunit|recruit|hiring|join\s*us|work\s*with\s*us|"
+        r"open\s*positions?|current\s*openings?|we['']?re\s+hiring", re.I)
+
     careers_url = ""
     for href, txt in home_links:
         if CAREER_TEXT_RE.search(txt) or is_career_url(href):
@@ -1798,30 +1736,42 @@ def crawl_company_website_deep(website_url: str, job_title: str) -> dict:
             break
 
     if not careers_url:
-        careers_url = _probe([
-            "/careers","/jobs","/job-openings","/vacancies",
-            "/work-with-us","/join-us","/opportunities",
-            "/careers/open-positions","/about/careers",
-            "/career","/recruitment","/join","/we-are-hiring",
-            "/careers.html","/jobs.html",
-            # French
-            "/carrieres","/carriere","/emplois","/emploi","/recrutement",
-            "/offres-emploi","/offres-d-emploi","/nous-rejoindre","/rejoignez-nous",
-        ])
-        if careers_url:
-            log.info(f"deep crawl: careers page from HEAD probe → {careers_url}")
+        for path in ["/careers","/jobs","/job-openings","/vacancies",
+                     "/work-with-us","/join-us","/opportunities",
+                     "/careers/open-positions","/about/careers",
+                     "/career","/recruitment","/join","/we-are-hiring",
+                     "/careers.html","/jobs.html"]:
+            if time.time() > deadline: break
+            candidate = root + path
+            try:
+                r = requests.head(candidate, headers=_next_headers(),
+                                  timeout=6, allow_redirects=True)
+                if r.status_code == 200:
+                    careers_url = candidate
+                    log.info(f"deep crawl: careers page from HEAD probe → {careers_url}")
+                    break
+            except Exception:
+                pass
 
     result["careers_url"] = careers_url
 
-    # STEP 2b — About page
+    # STEP 2b — Find the about page (for enrichment + logo fallback)
     about_url = ""
     for href, txt in home_links:
-        if is_about_url(href) or "about" in txt or "propos" in txt:
+        if is_about_url(href) or "about" in txt:
             about_url = href; break
     if not about_url:
-        about_url = _probe(["/about","/about-us","/our-story","/company","/who-we-are",
-                            "/about.html","/about-us.html",
-                            "/a-propos","/qui-sommes-nous","/presentation","/societe"])
+        for path in ["/about","/about-us","/our-story","/company","/who-we-are",
+                      "/about.html","/about-us.html"]:
+            if time.time() > deadline: break
+            candidate = root + path
+            try:
+                r = requests.head(candidate, headers=_next_headers(),
+                                  timeout=6, allow_redirects=True)
+                if r.status_code == 200:
+                    about_url = candidate; break
+            except Exception:
+                pass
     result["about_url"] = about_url
 
     if about_url and time.time() < deadline:
@@ -1829,26 +1779,37 @@ def crawl_company_website_deep(website_url: str, job_title: str) -> dict:
         if about_soup:
             _harvest_enrichment(about_soup, about_html, about_url)
 
-    # STEP 2c — Contact page
+    # STEP 2c — Contact page (enrichment: email/phone/address)
     contact_url = ""
     for href, txt in home_links:
         if is_contact_url(href) or "contact" in txt:
             contact_url = href; break
     if not contact_url:
-        contact_url = _probe(["/contact","/contact-us","/reach-us","/get-in-touch",
-                              "/contact.html","/contact-us.html",
-                              "/nous-contacter","/contactez-nous"])
+        for path in ["/contact","/contact-us","/reach-us","/get-in-touch",
+                      "/contact.html","/contact-us.html"]:
+            if time.time() > deadline: break
+            candidate = root + path
+            try:
+                r = requests.head(candidate, headers=_next_headers(),
+                                  timeout=6, allow_redirects=True)
+                if r.status_code == 200:
+                    contact_url = candidate; break
+            except Exception:
+                pass
 
     if contact_url and time.time() < deadline:
         contact_html, contact_soup = _get(contact_url)
         if contact_soup:
             _harvest_enrichment(contact_soup, contact_html, contact_url)
 
+    # If still no logo, try a dedicated logo hunt (homepage already tried,
+    # but re-attempt with about page too)
     if not result["logo"]:
         logo = get_company_website_logo(root, about_url)
         if logo:
             result["logo"] = logo
 
+    # If no careers page, still scan home/about/contact for an email and return
     if not careers_url:
         log.info(f"deep crawl: no careers page found at {root}")
         if result["email"]:
@@ -1860,6 +1821,7 @@ def crawl_company_website_deep(website_url: str, job_title: str) -> dict:
     if not careers_soup:
         return result
 
+    # Harvest enrichment from careers page too (sometimes about info lives there)
     _harvest_enrichment(careers_soup, careers_html, careers_url)
 
     career_links          = _same_domain_links(careers_soup, careers_url)
@@ -1867,8 +1829,7 @@ def crawl_company_website_deep(website_url: str, job_title: str) -> dict:
 
     for href, anchor_txt in career_links:
         if any(skip in href.lower() for skip in ["#","login","sign-in","signup",
-                                                   "register","privacy","terms",
-                                                   "connexion","inscription","confidentialite"]):
+                                                   "register","privacy","terms"]):
             continue
         score = _title_similarity(job_title, anchor_txt)
         for tag in careers_soup.find_all("a", href=True):
@@ -1906,7 +1867,15 @@ def crawl_company_website_deep(website_url: str, job_title: str) -> dict:
         result["method"]    = "deep_job_page_url"
         return result
 
+    # Harvest enrichment from the matched job page too (often has company blurb)
     _harvest_enrichment(job_soup, job_html, best_url)
+
+    APPLY_TEXT_RE  = re.compile(
+        r"apply\s*now|apply\s*online|apply\s*for\s+this|apply\s*here|"
+        r"submit\s*(your\s*)?(application|cv|resume)|send\s*(cv|resume|application)|"
+        r"click\s*to\s*apply|start\s*application", re.I)
+    APPLY_CLASS_RE = re.compile(
+        r"apply|btn[-_]?apply|cta[-_]?apply|job[-_]?apply|application[-_]?btn", re.I)
 
     apply_url = ""
 
@@ -1942,7 +1911,7 @@ def crawl_company_website_deep(website_url: str, job_title: str) -> dict:
     if not apply_url:
         for form in job_soup.find_all("form"):
             action = make_absolute(form.get("action", ""), best_url)
-            if action and not is_bad_url(action) and re.search(r"apply|postul|candidat", action.lower()):
+            if action and not is_bad_url(action) and "apply" in action.lower():
                 apply_url = action; break
 
     if not apply_url:
@@ -1972,7 +1941,8 @@ def crawl_company_website_deep(website_url: str, job_title: str) -> dict:
     return result
 
 # =============================================================================
-#  ABOUT / CONTACT / FOOTER SCRAPER (standalone)
+#  v6: ABOUT / CONTACT / FOOTER SCRAPER (standalone, used when deep crawl
+#      is skipped, e.g. because an apply URL was already found upstream)
 # =============================================================================
 
 def scrape_about_contact_footer(website_url: str) -> dict:
@@ -2003,18 +1973,6 @@ def scrape_about_contact_footer(website_url: str) -> dict:
             log.debug(f"about/contact fetch error ({url}): {e}")
             return None, None
 
-    def _probe(paths: list) -> str:
-        for path in paths:
-            if time.time() > deadline: break
-            try:
-                r = requests.head(root + path, headers=_next_headers(),
-                                  timeout=5, allow_redirects=True)
-                if r.status_code == 200:
-                    return root + path
-            except Exception:
-                pass
-        return ""
-
     result = dict(empty)
 
     def _harvest(soup: BeautifulSoup, html: str, page_url: str):
@@ -2024,21 +1982,82 @@ def scrape_about_contact_footer(website_url: str) -> dict:
             logo = _extract_logo_from_soup(soup, page_url)
             if logo and not is_placeholder_logo(logo):
                 result["logo"] = logo
+
         if not result["email"]:
             em = scan_page_for_email(soup, html)
             if em: result["email"] = em
+
         if not result["phone"]:
-            result["phone"] = _find_phone(full_text)
+            ph_patterns = [
+                r"\+\d[\d\s\-().]{7,18}\d",
+                r"\b0\d[\d\s\-().]{6,14}\d",
+                r"\(\d{2,4}\)\s*\d{3,4}[\s\-]\d{3,4}",
+            ]
+            for pat in ph_patterns:
+                ph_m = re.search(pat, full_text)
+                if ph_m:
+                    candidate = ph_m.group(0).strip()
+                    digits    = re.sub(r"\D", "", candidate)
+                    if 7 <= len(digits) <= 15:
+                        result["phone"] = candidate; break
+
         if not result["address"]:
-            result["address"] = _find_address(soup, full_text)
+            for el in soup.select(
+                "[itemprop='address'],[itemprop='streetAddress'],"
+                "[itemtype*='PostalAddress']"
+            ):
+                t = el.get_text(separator=", ", strip=True)
+                if len(t) > 10:
+                    result["address"] = t[:250]; break
+            if not result["address"]:
+                addr_m = re.search(
+                    r"\d+[\w\s,.\-]{5,120}"
+                    r"(?:street|st\b|avenue|ave\b|road|rd\b|boulevard|blvd|"
+                    r"lane|ln\b|drive|dr\b|way\b|close|court|building|floor|"
+                    r"suite|tower|plaza|district|zone|p\.?\s*o\.?\s*box|"
+                    r"burkina\ faso|ouagadougou|bobo-dioulasso|koudougou|burkina faso)",
+                    full_text, re.I)
+                if addr_m:
+                    result["address"] = addr_m.group(0).strip()[:250]
+
         if not result["founded"]:
-            result["founded"] = _find_founded(full_text)
+            fy = re.search(
+                r"(?:founded|established|incorporated|since|est\.?)\s*[:\-]?\s*((?:19|20)\d{2})",
+                full_text, re.I)
+            if fy: result["founded"] = fy.group(1)
+
         if not result["description"]:
-            result["description"] = _find_about(soup)
+            og = (soup.find("meta", property="og:description") or
+                  soup.find("meta", attrs={"name": "description"}))
+            if og:
+                desc = og.get("content", "").strip()
+                if len(desc) > 40:
+                    result["description"] = desc[:600]
+            if not result["description"]:
+                for p in soup.find_all("p"):
+                    t = p.get_text(strip=True)
+                    if len(t) > 80:
+                        result["description"] = t[:600]; break
+
         if not result["industry"]:
-            result["industry"] = _find_industry(soup, full_text)
+            meta_kw = ""
+            kw_tag = soup.find("meta", attrs={"name": "keywords"})
+            if kw_tag: meta_kw = kw_tag.get("content", "")
+            combined_for_industry = (meta_kw + " " + full_text[:1500]).lower()
+            for label, keywords in INDUSTRY_KEYWORDS:
+                if any(k in combined_for_industry for k in keywords):
+                    result["industry"] = label; break
+
         if not result["social_links"]:
-            result["social_links"] = _find_socials(soup)
+            socials = []
+            for a in soup.find_all("a", href=True):
+                href = a["href"].lower()
+                for platform in ["twitter.com","x.com","facebook.com","instagram.com",
+                                  "linkedin.com","youtube.com","tiktok.com"]:
+                    if platform in href and a["href"] not in socials:
+                        socials.append(a["href"]); break
+            if socials:
+                result["social_links"] = ", ".join(socials[:5])
 
     home_html, home_soup = _get(root)
     if home_soup:
@@ -2053,28 +2072,55 @@ def scrape_about_contact_footer(website_url: str) -> dict:
             href = make_absolute(tag.get("href", ""), root)
             if not href or root_domain not in urlparse(href).netloc: continue
             txt = tag.get_text(strip=True).lower()
-            if not about_url and (is_about_url(href) or "about" in txt or "propos" in txt):
+            if not about_url and (is_about_url(href) or "about" in txt):
                 about_url = href
             if not contact_url and (is_contact_url(href) or "contact" in txt):
                 contact_url = href
-            if not careers_url and (is_career_url(href) or CAREER_TEXT_RE.search(txt)):
+            if not careers_url and (is_career_url(href) or "career" in txt or "job" in txt):
                 careers_url = href
             if about_url and contact_url and careers_url: break
 
         if not about_url and time.time() < deadline:
-            about_url = _probe(["/about","/about-us","/our-story","/company","/who-we-are",
-                                "/a-propos","/qui-sommes-nous","/presentation"])
-        if not contact_url and time.time() < deadline:
-            contact_url = _probe(["/contact","/contact-us","/reach-us","/get-in-touch",
-                                  "/nous-contacter","/contactez-nous"])
-        if not careers_url and time.time() < deadline:
-            careers_url = _probe(["/careers","/jobs","/vacancies","/work-with-us","/join-us",
-                                  "/carrieres","/emplois","/recrutement","/nous-rejoindre"])
+            for path in ["/about","/about-us","/our-story","/company","/who-we-are"]:
+                try:
+                    r = requests.head(root + path, headers=_next_headers(),
+                                      timeout=5, allow_redirects=True)
+                    if r.status_code == 200:
+                        about_url = root + path; break
+                except Exception:
+                    pass
 
-        for page in (about_url, contact_url, careers_url):
-            if page and time.time() < deadline:
-                p_html, p_soup = _get(page)
-                if p_soup: _harvest(p_soup, p_html, page)
+        if not contact_url and time.time() < deadline:
+            for path in ["/contact","/contact-us","/reach-us","/get-in-touch"]:
+                try:
+                    r = requests.head(root + path, headers=_next_headers(),
+                                      timeout=5, allow_redirects=True)
+                    if r.status_code == 200:
+                        contact_url = root + path; break
+                except Exception:
+                    pass
+
+        if not careers_url and time.time() < deadline:
+            for path in ["/careers","/jobs","/vacancies","/work-with-us","/join-us"]:
+                try:
+                    r = requests.head(root + path, headers=_next_headers(),
+                                      timeout=5, allow_redirects=True)
+                    if r.status_code == 200:
+                        careers_url = root + path; break
+                except Exception:
+                    pass
+
+        if about_url and time.time() < deadline:
+            about_html, about_soup = _get(about_url)
+            if about_soup: _harvest(about_soup, about_html, about_url)
+
+        if contact_url and time.time() < deadline:
+            contact_html, contact_soup = _get(contact_url)
+            if contact_soup: _harvest(contact_soup, contact_html, contact_url)
+
+        if careers_url and time.time() < deadline:
+            careers_html, careers_soup = _get(careers_url)
+            if careers_soup: _harvest(careers_soup, careers_html, careers_url)
 
     if not result["logo"]:
         logo = get_company_website_logo(root)
@@ -2159,6 +2205,7 @@ def scrape_company_details(company_url: str) -> dict:
     ws_tag  = soup.select_one("a[data-tracking-control-name='about_website']")
     raw_ws  = (ws_tag.get("href", "") if ws_tag else "") or _get_detail("Website") or ld.get("company_website", "")
     website = decode_linkedin_apply_url(raw_ws) or raw_ws
+    # Blank if still LinkedIn
     website = blank_if_linkedin(website)
 
     name = (ld.get("company_name", "") or _sel("h1.org-top-card-summary__title", "h1", "title") or "")
@@ -2178,13 +2225,13 @@ def scrape_company_details(company_url: str) -> dict:
         "founded":      _get_detail("Founded") or ld.get("company_founded", ""),
         "specialties":  _get_detail("Specialties"),
         "website":      website,
-        "logo":         logo,
+        "logo":         logo,            # raw LinkedIn logo — may be placeholder/empty
         "about":        about,
-        "company_url":  base_url,   # LinkedIn company page URL — kept
+        "company_url":  base_url,        # LinkedIn company page URL — kept!
     }
 
 # =============================================================================
-#  WORDPRESS LOGO UPLOAD (legacy helper, unused by main flow)
+#  WORDPRESS LOGO UPLOAD
 # =============================================================================
 
 def upload_logo_to_wordpress(logo_url: str, company_name: str) -> str:
@@ -2195,9 +2242,9 @@ def upload_logo_to_wordpress(logo_url: str, company_name: str) -> str:
         if r.status_code != 200: return ""
         ct  = r.headers.get("Content-Type", "image/jpeg")
         ext = "png" if "png" in ct else "jpg"
-        fn  = _slugify(company_name) + "-logo." + ext
+        fn  = re.sub(r"[^a-z0-9]", "-", company_name.lower()) + "-logo." + ext
         creds = base64.b64encode(f"{WP_USER}:{WP_PASSWORD}".encode()).decode()
-        wr    = requests.post(WP_MEDIA_URL,
+        wr    = requests.post(WP_URL + "media",
                               headers={"Authorization": "Basic " + creds,
                                        "Content-Disposition": f"attachment; filename={fn}",
                                        "Content-Type": ct},
@@ -2259,7 +2306,7 @@ def crawl_company_website(website_url: str, job_title: str) -> dict:
     return {"url": root_url, "email": "", "method": "fallback_website"}
 
 # =============================================================================
-#  APPLICATION DETAILS EXTRACTOR  (priority chain)
+#  APPLICATION DETAILS EXTRACTOR  (v6 priority chain)
 # =============================================================================
 
 def extract_application_details(
@@ -2275,25 +2322,30 @@ def extract_application_details(
       0  JSON-LD apply URL
       1  LinkedIn "Apply" button on the job page
       2  Script tags on the job page
-      3  Deep crawl: home → careers → job listing → Apply button
+      3  v6 deep crawl: home → careers → job listing → Apply button
+         (also returns enrichment fields used by caller)
       4  Links / URLs in the job description
       5  Email from site_info (about/contact/footer scrape)
       6  v3 company website fallback crawl
-    Returns dict with: url, email, method (+ "_deep" enrichment dict).
+
+    Returns dict with at minimum: url, email, method.
+    If step 3 (deep crawl) ran, the result also includes "_deep" with the
+    full enrichment dict (logo/about/address/founded/industry/etc.) so the
+    caller can use it even if no apply URL/email is ultimately chosen.
     """
     desc_text = ""
     for sel in [".show-more-less-html__markup", ".description__text"]:
         el = soup.select_one(sel)
         if el: desc_text = el.get_text(); break
 
-    # 0. JSON-LD
+    # ── 0. JSON-LD ───────────────────────────────────────────────────────────
     if ld.get("apply_url") and not is_bad_url(ld["apply_url"]):
         url = blank_if_linkedin(ld["apply_url"])
         if url:
             log.info(f"apply found via JSON-LD: {url}")
             return {"url": url, "email": "", "method": "s0_jsonld"}
 
-    # 1. LinkedIn apply button
+    # ── 1. LinkedIn apply button ──────────────────────────────────────────────
     apply_btn = follow_linkedin_apply_button(soup, job_url)
     if apply_btn:
         apply_btn = blank_if_linkedin(apply_btn)
@@ -2301,7 +2353,7 @@ def extract_application_details(
             log.info(f"apply found via LinkedIn button: {apply_btn}")
             return {"url": apply_btn, "email": "", "method": "s0_apply_button"}
 
-    # 2. Script tags on job page
+    # ── 2. Script tags on job page ────────────────────────────────────────────
     for script in soup.find_all("script"):
         txt = script.string or ""
         for pat in [r'"applyStartUrl"\s*:\s*"([^"]+)"',
@@ -2314,10 +2366,10 @@ def extract_application_details(
                     log.info(f"apply found via script tag: {cand}")
                     return {"url": cand, "email": "", "method": "s1b_script_tag"}
 
-    # 3. Deep crawl company website
+    # ── 3. Deep crawl company website (apply + enrichment) ───────────────────
     deep_info = {}
     if company_website and not should_skip_crawl(company_website):
-        log.info(f"deep crawl starting: {company_website} for '{job_title}'")
+        log.info(f"v6 deep crawl starting: {company_website} for '{job_title}'")
         deep_info = crawl_company_website_deep(company_website, job_title)
         if deep_info.get("email"):
             log.info(f"apply found via deep crawl (email): {deep_info['email']}")
@@ -2330,7 +2382,7 @@ def extract_application_details(
                 return {"url": apply_url, "email": "",
                         "method": deep_info.get("method") or "deep_url", "_deep": deep_info}
 
-    # 4. Links / URLs in job description
+    # ── 4. Links / URLs in job description ────────────────────────────────────
     desc_el = (soup.select_one(".show-more-less-html__markup") or
                soup.select_one(".description__text"))
     if desc_el:
@@ -2352,12 +2404,12 @@ def extract_application_details(
         log.info(f"apply found via description email: {em}")
         return {"url": "", "email": em, "method": "s5_desc_email", "_deep": deep_info}
 
-    # 5. Email from site_info
+    # ── 5. Email from site_info ────────────────────────────────────────────────
     if site_info and site_info.get("email"):
         log.info(f"apply found via site_info email: {site_info['email']}")
         return {"url": "", "email": site_info["email"], "method": "site_info_email", "_deep": deep_info}
 
-    # 6. v3 fallback crawl
+    # ── 6. v3 fallback crawl ──────────────────────────────────────────────────
     resolved = decode_linkedin_apply_url(company_website) or company_website
     resolved = blank_if_linkedin(resolved)
     if resolved and not is_bad_url(resolved):
@@ -2414,20 +2466,6 @@ def get_workplace_type(soup: BeautifulSoup) -> str:
     return ""
 
 # =============================================================================
-#  KEYWORD MATCHING (short alphabetic tokens use word boundaries)
-# =============================================================================
-
-def _kw_in(k: str, text: str) -> bool:
-    """
-    Plain substring match for longer / punctuated keywords; word-boundary
-    match for short alphabetic ones ('pa', 'cap', 'ong', 'seo', 'dea' ...)
-    so they don't fire inside unrelated words ('pas', 'capable', 'long').
-    """
-    if len(k) <= 4 and k.isalpha():
-        return re.search(rf"(?<![a-zà-ÿ]){re.escape(k)}(?![a-zà-ÿ])", text) is not None
-    return k in text
-
-# =============================================================================
 #  JOB FIELD INFERENCE
 # =============================================================================
 
@@ -2436,144 +2474,95 @@ FIELD_KEYWORD_MAP = [
      ["software engineer","developer","devops","frontend","backend","full stack","fullstack",
       "sysadmin","cloud","cybersecurity","data engineer","machine learning","artificial intelligence",
       "ai/ml","it support","network engineer","database","kubernetes","docker","aws","azure",
-      "react","node.js","python developer","java developer",
-      "développeur","developpeur","administrateur système","administrateur réseau","informaticien"],
-     ["programming","coding","api","agile","scrum","git","linux","server","infrastructure","software",
-      "informatique","logiciel","serveur","réseau"]),
+      "react","node.js","python developer","java developer"],
+     ["programming","coding","api","agile","scrum","git","linux","server","infrastructure","software"]),
     ("Finance & Accounting",
      ["accountant","auditor","finance manager","financial analyst","cfo","treasurer","tax",
       "bookkeeper","payroll","budget analyst","credit analyst","investment","portfolio manager",
-      "risk analyst","forex","actuary","acca","cfa","cpa",
-      "comptable","comptabilité","audit","trésorerie","fiscalité","contrôleur de gestion",
-      "analyste financier","chargé de crédit"],
-     ["financial","accounting","balance sheet","p&l","reconciliation","ifrs","gaap","ledger","invoicing",
-      "bilan","syscohada","facturation","rapprochement bancaire"]),
+      "risk analyst","forex","actuary","acca","cfa","cpa"],
+     ["financial","accounting","balance sheet","p&l","reconciliation","ifrs","gaap","ledger","invoicing"]),
     ("Sales & Business Development",
      ["sales executive","sales manager","business development","account manager",
       "sales representative","bd manager","regional sales","key account","sales director",
-      "commercial manager","sales officer",
-      "commercial","chargé de clientèle","développement commercial","vendeur","responsable commercial",
-      "délégué commercial"],
-     ["revenue","pipeline","crm","leads","prospects","quota","target","upsell","cross-sell","b2b","b2c",
-      "chiffre d'affaires","prospection","clientèle","objectifs de vente"]),
+      "commercial manager","sales officer"],
+     ["revenue","pipeline","crm","leads","prospects","quota","target","upsell","cross-sell","b2b","b2c"]),
     ("Marketing & Communications",
      ["marketing manager","digital marketing","seo","sem","content marketer","social media manager",
       "brand manager","marketing executive","communications manager","pr manager","copywriter",
-      "growth hacker","email marketing","campaign manager",
-      "responsable marketing","chargé de communication","community manager","responsable communication"],
+      "growth hacker","email marketing","campaign manager"],
      ["marketing","branding","advertising","social media","content","campaign","analytics",
-      "google ads","facebook ads","influencer","communication","publicité","réseaux sociaux"]),
+      "google ads","facebook ads","influencer"]),
     ("Human Resources",
      ["hr manager","human resources","recruiter","talent acquisition","hr business partner",
       "hrbp","hr officer","compensation","benefits manager","organisational development",
-      "learning and development","l&d","hr generalist","payroll manager",
-      "ressources humaines","responsable rh","chargé de recrutement","gestionnaire de paie"],
-     ["recruitment","onboarding","performance management","employee relations","hr","workforce",
-      "recrutement","paie","gestion des carrières","formation du personnel"]),
+      "learning and development","l&d","hr generalist","payroll manager"],
+     ["recruitment","onboarding","performance management","employee relations","hr","workforce"]),
     ("Engineering",
      ["mechanical engineer","civil engineer","electrical engineer","structural engineer",
       "process engineer","project engineer","maintenance engineer","production engineer",
-      "quality engineer","safety engineer","site engineer","design engineer",
-      "ingénieur","génie civil","électricien","mécanicien","technicien de maintenance",
-      "ingénieur topographe","géologue","ingénieur des mines"],
-     ["engineering","cad","autocad","solidworks","manufacturing","plant","machinery","commissioning",
-      "maintenance","génie","mines","forage"]),
+      "quality engineer","safety engineer","site engineer","design engineer"],
+     ["engineering","cad","autocad","solidworks","manufacturing","plant","machinery","commissioning"]),
     ("Healthcare & Medicine",
      ["doctor","physician","nurse","pharmacist","medical officer","surgeon","anaesthetist",
       "physiotherapist","radiographer","lab technician","clinical","healthcare manager",
-      "occupational therapist","dentist","midwife",
-      "médecin","infirmier","infirmière","pharmacien","sage-femme","technicien de laboratoire",
-      "chirurgien","kinésithérapeute"],
-     ["hospital","clinic","patient","medical","health","pharmaceutical","diagnosis","treatment",
-      "santé","hôpital","clinique","soins","médical"]),
+      "occupational therapist","dentist","midwife"],
+     ["hospital","clinic","patient","medical","health","pharmaceutical","diagnosis","treatment"]),
     ("Education & Training",
      ["teacher","lecturer","professor","trainer","educator","tutor","school principal",
-      "academic","curriculum","e-learning","instructional designer","teaching assistant",
-      "enseignant","formateur","professeur","éducateur","directeur d'école","chargé de cours"],
-     ["school","university","college","classroom","students","pedagogy","curriculum","education",
-      "école","université","élèves","étudiants","pédagogie","éducation"]),
+      "academic","curriculum","e-learning","instructional designer","teaching assistant"],
+     ["school","university","college","classroom","students","pedagogy","curriculum","education"]),
     ("Hospitality & Tourism",
      ["hotel manager","front desk","housekeeping","chef","sous chef","food and beverage",
       "f&b manager","restaurant manager","bartender","waiter","concierge","tour guide",
-      "travel agent","events coordinator","catering",
-      "réceptionniste","gouvernante","cuisinier","serveur","barman","directeur d'hôtel","traiteur"],
-     ["hospitality","hotel","resort","tourism","guest","accommodation","restaurant","kitchen",
-      "hôtellerie","hôtel","tourisme","restauration","clients","cuisine"]),
+      "travel agent","events coordinator","catering"],
+     ["hospitality","hotel","resort","tourism","guest","accommodation","restaurant","kitchen"]),
     ("Logistics & Supply Chain",
      ["supply chain manager","logistics coordinator","warehouse manager","fleet manager",
       "procurement manager","purchasing manager","import export","freight","shipping coordinator",
-      "inventory manager","demand planner",
-      "logisticien","responsable logistique","chauffeur","magasinier","responsable achats",
-      "agent de transit","gestionnaire de stock","approvisionneur"],
-     ["logistics","supply chain","warehouse","inventory","freight","procurement","sourcing",
-      "logistique","approvisionnement","transit","stock","entrepôt","achats","douane"]),
+      "inventory manager","demand planner"],
+     ["logistics","supply chain","warehouse","inventory","freight","procurement","sourcing"]),
     ("Legal",
      ["lawyer","attorney","legal counsel","paralegal","compliance officer","legal advisor",
-      "solicitor","barrister","corporate counsel","legal manager","contract manager",
-      "avocat","juriste","conseiller juridique","responsable conformité","clerc","huissier","notaire"],
-     ["legal","law","contracts","litigation","regulatory","compliance","gdpr",
-      "juridique","droit","contrats","contentieux","réglementation","conformité"]),
+      "solicitor","barrister","corporate counsel","legal manager","contract manager"],
+     ["legal","law","contracts","litigation","regulatory","compliance","gdpr"]),
     ("Administration & Operations",
      ["office manager","executive assistant","administrative officer","operations manager",
       "pa","personal assistant","receptionist","data entry","office administrator",
-      "company secretary","business analyst",
-      "assistant administratif","assistante de direction","secrétaire","gestionnaire",
-      "responsable des opérations","agent administratif","réceptionniste","chargé d'administration"],
-     ["administration","operations","office","coordination","scheduling","reporting","clerical",
-      "secrétariat","classement","agenda","courrier"]),
+      "company secretary","business analyst"],
+     ["administration","operations","office","coordination","scheduling","reporting","clerical"]),
     ("Customer Service",
      ["customer service","call centre","customer success","customer support","help desk",
-      "service advisor","client relations","customer experience","contact centre",
-      "service client","téléconseiller","conseiller clientèle","relation client","chargé de clientèle"],
-     ["customer","support","helpdesk","tickets","escalation","satisfaction","service level",
-      "clients","réclamations","accueil"]),
+      "service advisor","client relations","customer experience","contact centre"],
+     ["customer","support","helpdesk","tickets","escalation","satisfaction","service level"]),
     ("Construction & Real Estate",
      ["quantity surveyor","site supervisor","project manager construction","architect",
       "draughtsman","property manager","estate agent","real estate","building inspector",
-      "land surveyor","construction manager",
-      "conducteur de travaux","chef de chantier","architecte","dessinateur","métreur",
-      "agent immobilier","topographe","btp","ingénieur btp"],
-     ["construction","building","property","real estate","site","contractor","tender",
-      "bâtiment","chantier","immobilier","travaux","appel d'offres","btp"]),
+      "land surveyor","construction manager"],
+     ["construction","building","property","real estate","site","contractor","tender"]),
     ("Manufacturing & Production",
      ["production manager","quality control","quality assurance","qa","qc","factory manager",
-      "plant manager","production supervisor","assembly","cnc operator","technician",
-      "responsable de production","contrôle qualité","chef d'usine","opérateur de production",
-      "technicien de production"],
-     ["production","manufacturing","factory","assembly","quality","lean","six sigma",
-      "usine","fabrication","qualité","transformation"]),
+      "plant manager","production supervisor","assembly","cnc operator","technician"],
+     ["production","manufacturing","factory","assembly","quality","lean","six sigma"]),
     ("Design & Creative",
      ["graphic designer","ui/ux","product designer","art director","creative director",
-      "animator","illustrator","photographer","videographer","motion designer","web designer",
-      "graphiste","infographiste","directeur artistique","photographe","vidéaste","designer"],
-     ["design","creative","adobe","figma","photoshop","illustrator","indesign","sketch","branding",
-      "créatif","montage vidéo","maquette"]),
+      "animator","illustrator","photographer","videographer","motion designer","web designer"],
+     ["design","creative","adobe","figma","photoshop","illustrator","indesign","sketch","branding"]),
     ("Research & Science",
      ["research scientist","data scientist","lab researcher","research analyst",
-      "clinical researcher","environmental scientist","chemist","biologist","statistician",
-      "chercheur","analyste de données","chimiste","biologiste","statisticien","agronome",
-      "chargé de suivi-évaluation","suivi et évaluation"],
-     ["research","analysis","data","laboratory","science","experiment","findings","methodology",
-      "recherche","laboratoire","enquête","méthodologie","données"]),
+      "clinical researcher","environmental scientist","chemist","biologist","statistician"],
+     ["research","analysis","data","laboratory","science","experiment","findings","methodology"]),
     ("Security",
      ["security officer","security guard","security manager","cctv","loss prevention",
-      "risk manager","health and safety","hse officer","osh","fire safety",
-      "agent de sécurité","gardien","responsable sécurité","vigile","responsable hse","superviseur sécurité"],
-     ["security","safety","risk","surveillance","patrol","access control","emergency",
-      "sécurité","gardiennage","incendie","hygiène et sécurité"]),
+      "risk manager","health and safety","hse officer","osh","fire safety"],
+     ["security","safety","risk","surveillance","patrol","access control","emergency"]),
     ("Media & Journalism",
      ["journalist","editor","reporter","broadcast","news anchor","content creator",
-      "media manager","radio","television","producer","scriptwriter",
-      "journaliste","rédacteur","reporter","présentateur","animateur","réalisateur","monteur"],
-     ["media","journalism","broadcast","news","editorial","publishing","press",
-      "médias","presse","édition","audiovisuel"]),
+      "media manager","radio","television","producer","scriptwriter"],
+     ["media","journalism","broadcast","news","editorial","publishing","press"]),
     ("Non-Profit & Social Work",
      ["social worker","ngo","charity","programme coordinator","community development",
-      "welfare officer","case manager","development officer","fundraiser","volunteer coordinator",
-      "travailleur social","assistant social","ong","coordinateur de projet","chargé de programme",
-      "humanitaire","chef de projet humanitaire","animateur communautaire"],
-     ["social","ngo","community","welfare","beneficiary","donor","impact","charity",
-      "bénéficiaires","bailleurs","humanitaire","développement communautaire","communautaire"]),
+      "welfare officer","case manager","development officer","fundraiser","volunteer coordinator"],
+     ["social","ngo","community","welfare","beneficiary","donor","impact","charity"]),
 ]
 
 def infer_job_field(title: str, description: str) -> str:
@@ -2581,68 +2570,50 @@ def infer_job_field(title: str, description: str) -> str:
     combined = ((title or "") + " " + (description or "")).lower()
     best_field, best_score = "", 0
     for label, high_keys, supporting in FIELD_KEYWORD_MAP:
-        score  = sum(3 for k in high_keys   if _kw_in(k, combined))
-        score += sum(1 for k in supporting  if _kw_in(k, combined))
+        score  = sum(3 for k in high_keys if k in combined)
+        score += sum(1 for k in supporting if k in combined)
         if score > best_score: best_score, best_field = score, label
     if best_score >= 3: return best_field
     return ""
 
 # =============================================================================
-#  QUALIFICATION / EXPERIENCE EXTRACTORS  (EN + FR)
+#  QUALIFICATION / EXPERIENCE EXTRACTORS
 # =============================================================================
 
 QUALIFICATION_TIERS = [
-    ("PhD / Doctorate",          ["phd","ph.d","doctorate","doctoral","doctor of philosophy",
-                                   "doctorat","thèse de doctorat","bac+8","bac +8"]),
+    ("PhD / Doctorate",          ["phd","ph.d","doctorate","doctoral","doctor of philosophy"]),
     ("Master's Degree",          ["master","msc","m.sc","ma ","m.a ","mba","m.b.a","meng","m.eng","mphil",
-                                   "postgraduate","post-graduate","post graduate",
-                                   "bac+5","bac +5","bac + 5","bac5","dess","dea","diplôme d'ingénieur",
-                                   "ingénieur d'état","ingénieur de conception","3ème cycle","troisième cycle"]),
+                                   "postgraduate","post-graduate","post graduate"]),
     ("Bachelor's Degree",        ["bachelor","bsc","b.sc","ba ","b.a ","beng","b.eng","bcom","b.com","bba",
-                                   "llb","degree in","undergraduate degree","honours degree","hons",
-                                   "licence en","licence pro","licence professionnelle","bac+3","bac +3","bac + 3",
-                                   "bac+4","bac +4","bac + 4","maîtrise en","maitrise en","ingénieur des travaux"]),
+                                   "llb","degree in","undergraduate degree","honours degree","hons"]),
     ("Higher National Diploma",  ["hnd","hnc","higher national diploma","higher national certificate",
-                                   "higher diploma","advanced diploma",
-                                   "bts","dut","bac+2","bac +2","bac + 2","dts","deug"]),
-    ("Diploma",                  ["diploma","dip ","dip.","associate degree","foundation degree",
-                                   "diplôme de","diplôme en","diplôme d'","diplome de","diplôme professionnel","dep","cap","bep","brevet de technicien","bepc"]),
+                                   "higher diploma","advanced diploma"]),
+    ("Diploma",                  ["diploma","dip ","dip.","associate degree","foundation degree"]),
     ("Professional Certification",["acca","cpa","cfa","cima","pmp","prince2","cissp","aws certified",
                                     "comptia","cisco","ccna","ccnp","shrm","cipd","chartered",
                                     "certified public","certified financial","certified project",
-                                    "professional certification","professional certificate",
-                                    "certification professionnelle","expert-comptable","dscg"]),
+                                    "professional certification","professional certificate"]),
     ("A-Levels / HSC",           ["a-level","a level","hsc","higher school certificate","ib diploma",
-                                   "international baccalaureate","gce advanced",
-                                   "baccalauréat","baccalaureat","bac ","bac+0","bac série"]),
+                                   "international baccalaureate","gce advanced"]),
     ("O-Levels / School Certificate",["o-level","o level","igcse","gcse","school certificate",
-                                       "sc ","cpe","certificate of primary",
-                                       "cep ","certificat d'études primaires","niveau bepc","niveau 3ème"]),
+                                       "sc ","cpe","certificate of primary"]),
     ("No Formal Qualification Required",["no qualification","no degree","no formal","school leaver",
-                                          "entry level","no experience required","training provided","will train",
-                                          "débutant accepté","debutant accepte","sans diplôme","sans diplome",
-                                          "formation assurée","formation assuree","niveau non exigé"]),
+                                          "entry level","no experience required","training provided","will train"]),
 ]
 
 def extract_qualification(text: str) -> str:
     if not text: return ""
-    if re.search(r"nursery|primary years|ib pyp|aged between|boys and girls|maternelle|école primaire", text, re.I): return ""
+    if re.search(r"nursery|primary years|ib pyp|aged between|boys and girls", text, re.I): return ""
     lower = text.lower()
     for label, keywords in QUALIFICATION_TIERS:
-        if any(_kw_in(k, lower) for k in keywords): return label
+        if any(k in lower for k in keywords): return label
     return ""
 
 NO_EXP_KW = ["no experience","no prior experience","fresh graduate","freshers",
               "entry level","entry-level","0 years","zero experience",
-              "training provided","will train","no experience required",
-              # French
-              "débutant","debutant","jeune diplômé","jeunes diplômés","jeune diplome",
-              "sans expérience","sans experience","première expérience","premiere experience",
-              "formation assurée","formation assuree","expérience non exigée"]
+              "training provided","will train","no experience required"]
 LESS1_KW  = ["less than 1 year","under 1 year","6 months","less than a year",
-              "some experience","minimal experience",
-              # French
-              "moins d'un an","moins de 1 an","moins d’un an","6 mois","quelques mois d'expérience"]
+              "some experience","minimal experience"]
 
 def years_to_band(n: int) -> str:
     if n <= 0:  return "No Experience Required"
@@ -2653,7 +2624,7 @@ def years_to_band(n: int) -> str:
 
 def extract_experience(text: str) -> str:
     if not text: return ""
-    if re.search(r"aged?\s+between|boys\s+and\s+girls|nursery|primary\s+years|IB\s+PYP|maternelle", text, re.I): return ""
+    if re.search(r"aged?\s+between|boys\s+and\s+girls|nursery|primary\s+years|IB\s+PYP", text, re.I): return ""
     lower = text.lower()
     if any(k in lower for k in NO_EXP_KW): return "No Experience Required"
     if any(k in lower for k in LESS1_KW):  return "Less than 1 Year"
@@ -2662,12 +2633,6 @@ def extract_experience(text: str) -> str:
         r"(\d+)\s*\+\s*years?\s*(?:of\s+)?(?:experience)?",
         r"(?:minimum|at\s+least|over|more\s+than)\s+(\d+)\s*\+?\s*years?",
         r"(\d+)\s*years?\s*(?:of\s+)?(?:relevant\s+)?(?:work\s+)?experience",
-        # French
-        r"(\d+)\s*[-–à]+\s*(\d+)\s*ans?\b",
-        r"(\d+)\s*\+\s*ans?\b",
-        r"(?:minimum|au\s+moins|plus\s+de|minimum\s+de)\s+(\d+)\s*\+?\s*(?:ans?|années?)\b",
-        r"(\d+)\s*(?:ans?|années?)\s*(?:d['’]\s*)?(?:expérience|experience)",
-        r"expérience\s+(?:de\s+)?(?:minimum\s+)?(\d+)\s*(?:ans?|années?)",
     ]
     for p in patterns:
         m = re.search(p, text, re.I)
@@ -2678,12 +2643,12 @@ def extract_experience(text: str) -> str:
     return ""
 
 # =============================================================================
-#  JOB DETAIL SCRAPER  (+ language-aware paraphrase)
+#  JOB DETAIL SCRAPER  (v7 + paraphrase)
 # =============================================================================
 
 def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) -> dict | None:
     """
-    Scrape a single LinkedIn job then paraphrase key fields (French or English).
+    Scrape a single LinkedIn job (v7 layers) then paraphrase key fields.
     Returns the job dict or None.
     """
     job_id = make_job_id(job_url)
@@ -2735,7 +2700,8 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
     raw_desc    = sel_text(".show-more-less-html__markup", ".description__text")
     description = clean_description(raw_desc)
 
-    # Decide which paraphrase prompts (fr / en) to use — "other" is skipped
+    # v7: detect language of the description so we know whether to run the
+    # English-oriented paraphrase prompts.
     desc_lang = detect_text_language(description)
 
     salary = ""
@@ -2745,7 +2711,7 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
     if not salary:
         for chip in soup.select(".job-details-jobs-unified-top-card__job-insight"):
             t = chip.get_text(strip=True)
-            if re.search(r"\$|€|FCFA|F\s?CFA|XOF|CFA|MUR|Rs\.?|SAR|salary|salaire|/yr|/hour|/an|/mois|per month|par mois", t, re.I):
+            if re.search(r"\$|XOF|CFA|salary|/yr|/hour|per month", t, re.I):
                 salary = t; break
 
     raw_job_type      = get_job_criteria(soup, "Employment type") or workplace_type
@@ -2771,7 +2737,8 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
             if v and str(v).strip(): return str(v).strip()
         return ""
 
-    # Filter out LinkedIn login-wall placeholders before merging
+    # v7: filter out LinkedIn login-wall placeholders ("Sign in", favicon logo)
+    # before merging, so they never win the _first() priority chain.
     company_name_li = company.get("name", "")
     if is_bad_company_name(company_name_li):
         company_name_li = ""
@@ -2794,34 +2761,40 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
         extract_company_from_job_url(job_url),
     )
     merged_industry = _first(company.get("industry"), job_page_co.get("company_industry"), linkedin_industry)
-    merged_logo_li  = _first(company_logo_li, job_page_co.get("company_logo"))
+    merged_logo_li  = _first(company_logo_li, job_page_co.get("company_logo"))   # raw LinkedIn logo
     merged_website  = _first(company.get("website"),  job_page_co.get("company_website"))
     merged_hq       = _first(company.get("headquarters"), job_page_co.get("company_address"))
     merged_founded  = _first(company.get("founded"),  job_page_co.get("company_founded"))
     merged_type     = _first(company.get("type"))
     merged_about    = _first(company.get("about"),    job_page_co.get("company_about"))
-    company_url_out = _first(company.get("company_url"), company_url_raw)
+    company_url_out = _first(company.get("company_url"), company_url_raw)  # LinkedIn company URL, kept as-is
 
+    # Ensure merged_website is not a LinkedIn URL
     merged_website = blank_if_linkedin(merged_website)
 
+    # ── LAYER 4: deep company website crawl (apply + enrichment) ────────────
     site_info: dict = {}
     deep_enrich: dict = {}
 
     job_field = linkedin_function or merged_industry or infer_job_field(title, description)
 
-    # ── LAYER 5: application details (deep crawl + all fallbacks) ────────────
+    # ── LAYER 5: application details (v6 deep crawl + all fallbacks) ─────────
     time.sleep(0.2)
     apply_data = extract_application_details(
         job_url, soup, merged_website, ld,
         job_title=title,
-        site_info=site_info,
+        site_info=site_info,   # populated below if deep crawl wasn't already done
     )
     deep_enrich = apply_data.get("_deep") or {}
 
+    # If the deep crawl above didn't happen (e.g. no website at all) but we
+    # do have a website, run the standalone about/contact/footer scraper so
+    # we still try to fill missing company fields + logo.
     if not deep_enrich and merged_website and not should_skip_crawl(merged_website):
-        log.info(f"about/contact/footer crawl (standalone): {merged_website}")
+        log.info(f"v6 about/contact/footer crawl (standalone): {merged_website}")
         deep_enrich = scrape_about_contact_footer(merged_website)
 
+    # Use deep_enrich to fill in missing company fields
     if deep_enrich:
         if not merged_hq      and deep_enrich.get("address"):
             merged_hq = deep_enrich["address"]
@@ -2838,7 +2811,8 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
             if phone_note not in (merged_about or ""):
                 merged_about = (merged_about + "\n" + phone_note).strip() if merged_about else phone_note
 
-    # Last-resort company name from the website domain
+    # If we still don't have a usable company name (e.g. LinkedIn page was a
+    # login wall AND the job page had nothing), try the website domain itself.
     if is_bad_company_name(merged_name) and merged_website:
         try:
             netloc = urlparse(merged_website).netloc
@@ -2849,7 +2823,8 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
         except Exception:
             pass
 
-    # ── LOGO: prefer company-website logo over LinkedIn's ────────────────────
+    # ── LOGO: prefer company website logo over LinkedIn's (which is often
+    #          missing or a generic placeholder) ─────────────────────────────
     company_site_logo = (deep_enrich.get("logo") if deep_enrich else "") or ""
     if not company_site_logo and merged_website and not should_skip_crawl(merged_website):
         company_site_logo = get_company_website_logo(merged_website)
@@ -2880,7 +2855,7 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
     experience     = extract_experience(description)
 
     # ─────────────────────────────────────────────────────────────────────────
-    #  ▶▶ PARAPHRASE  (French / English; other languages kept as-is)
+    #  ▶▶ PARAPHRASE
     # ─────────────────────────────────────────────────────────────────────────
     mark_scraped(job_id, job_url, title, merged_name)
     processed_ids.add(job_id)
@@ -2890,17 +2865,18 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
     paraphrased_desc  = description
     paraphrased_about = merged_about
 
-    if ENABLE_PARAPHRASE and MISTRAL_API_KEY and desc_lang in ("fr", "en"):
-        print(C_BLUE(f"\n  ✍️  Paraphrasing '{title}' ({desc_lang}) ..."))
-        paraphrased_title = paraphrase_title(title, desc_lang)
-        paraphrased_desc  = paraphrase_description(description, desc_lang)
+    # v7: skip the English-oriented paraphrase prompts for predominantly
+    # Arabic descriptions — they're kept as-is (now correctly preserved by
+    # sanitize_text) and flagged via _lang for manual review/translation.
+    if ENABLE_PARAPHRASE and MISTRAL_API_KEY and desc_lang != "ar":
+        print(C_BLUE(f"\n  ✍️  Paraphrasing '{title}' ..."))
+        paraphrased_title = paraphrase_title(title)
+        paraphrased_desc  = paraphrase_description(description)
         if merged_about:
-            about_lang = detect_text_language(merged_about)
-            if about_lang in ("fr", "en"):
-                paraphrased_about = paraphrase_company(merged_about, about_lang)
+            paraphrased_about = paraphrase_company(merged_about)
         mark_paraphrased(job_id)
-    elif desc_lang == "other":
-        print(C_DIM("  ⚠️  Paraphrasing skipped (unsupported description language)"))
+    elif desc_lang == "ar":
+        print(C_DIM("  ⚠️  Paraphrasing skipped (description detected as Arabic)"))
     else:
         print(C_DIM("  ⚠️  Paraphrasing skipped (ENABLE_PARAPHRASE=False or MISTRAL_API_KEY not set)"))
 
@@ -2912,7 +2888,7 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
         # Original fields (for audit / duplicate detection)
         "originalTitle":     title,
         "originalDesc":      description,
-        # Structured fields
+        # Structured fields — match standardized column order
         "jobType":           job_type,
         "jobQualifications": qualifications,
         "jobExperience":     experience,
@@ -2920,14 +2896,14 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
         "jobField":          job_field,
         "datePosted":        posted_date,
         "deadline":          effective_deadline,
-        "application":       apply_link,
-        "companyUrl":        company_url_out,
+        "application":       apply_link,          # LinkedIn URLs already blanked
+        "companyUrl":        company_url_out,      # LinkedIn company page URL — KEPT
         "companyName":       merged_name,
         "companyLogo":       clean_logo_url(merged_logo),
         "companyIndustry":   merged_industry,
         "companyFounded":    merged_founded,
         "companyType":       merged_type,
-        "companyWebsite":    merged_website,
+        "companyWebsite":    merged_website,       # LinkedIn URLs already blanked
         "companyAddress":    merged_hq,
         "jobUrl":            job_url,
         "estimatedDeadline": estimated_deadline,
@@ -2944,16 +2920,14 @@ def scrape_job_details(job_url: str, processed_ids: set, processed_urls: set) ->
 
 def _wp_auth_headers() -> dict:
     token = base64.b64encode(f"{WP_USER}:{WP_PASSWORD}".encode()).decode()
-    h = {"Authorization": f"Basic {token}", "Content-Type": "application/json",
-         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"}
+    h = {"Authorization": f"Basic {token}", "Content-Type": "application/json", "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"}
     if INTERNAL_BOT_KEY:
         h["X-Internal-Auth"] = INTERNAL_BOT_KEY
     return h
 
 def get_or_create_term(taxonomy_url: str, name: str) -> int | None:
     if not name or not name.strip(): return None
-    slug = _slugify(name)
-    if not slug: return None
+    slug = re.sub(r"[^a-z0-9-]", "-", name.lower().strip())
     h = _wp_auth_headers()
     try:
         r = requests.get(f"{taxonomy_url}?slug={slug}", headers=h, timeout=10, verify=False)
@@ -2982,7 +2956,7 @@ def post_job_to_wordpress(job: dict) -> tuple:
     if not title or not description:
         return None, None
 
-    slug = _slugify(title, 80)
+    slug = re.sub(r"[^a-z0-9-]", "-", title.lower())[:80]
     try:
         r = requests.get(f"{WP_JOBS_URL}?slug={slug}", headers=h, timeout=10, verify=False)
         posts = r.json()
@@ -2992,6 +2966,9 @@ def post_job_to_wordpress(job: dict) -> tuple:
     except Exception:
         pass
 
+    # All URL fields already have LinkedIn blanked at scrape time
+    # (Company URL is the LinkedIn company page and IS sent — it's a
+    #  user-facing LinkedIn profile link, not an apply/application link)
     logo_url    = sanitize_text(job.get("companyLogo", ""), is_url=True)
     location    = sanitize_text(job.get("jobLocation", ""))
     raw_type    = sanitize_text(job.get("jobType", "Full-time"))
@@ -3011,7 +2988,8 @@ def post_job_to_wordpress(job: dict) -> tuple:
     salary      = sanitize_text(job.get("salaryRange", ""))
     about       = sanitize_text(job.get("companyDetails", ""))
 
-    # Extra safety check (application + website only — companyUrl may be LinkedIn)
+    # Extra safety check before posting (application + website only —
+    # companyUrl is intentionally allowed to be a LinkedIn URL)
     application = blank_if_linkedin(application)
     co_website  = blank_if_linkedin(co_website)
 
@@ -3029,7 +3007,7 @@ def post_job_to_wordpress(job: dict) -> tuple:
             if img_r.status_code == 200:
                 ct  = img_r.headers.get("Content-Type", "image/jpeg")
                 ext = "png" if "png" in ct else "jpg"
-                fn  = (_slugify(company) or "company") + "-logo." + ext
+                fn  = re.sub(r"[^a-z0-9]", "-", company.lower()) + "-logo." + ext
                 up_h = dict(_wp_auth_headers())
                 up_h["Content-Disposition"] = f"attachment; filename={fn}"
                 up_h["Content-Type"] = ct
@@ -3044,14 +3022,7 @@ def post_job_to_wordpress(job: dict) -> tuple:
     job_type_term_id = get_or_create_term(f"{WP_BASE}/job_listing_type",
                                            job_type_s.replace("-", " ").title())
 
-    # Tagline — language-aware; skipped for unsupported languages
-    tagline = ""
-    if about:
-        about_lang = detect_text_language(about)
-        if about_lang in PROMPTS:
-            tagline = paraphrase_tagline(about[:300], about_lang)
-        else:
-            tagline = about[:120].rsplit(" ", 1)[0]
+    tagline = paraphrase_tagline(about[:300]) if about else ""
 
     payload = {
         "title":          title,
@@ -3153,11 +3124,10 @@ def print_job_verbose(job: dict, index: int, total: int):
 # =============================================================================
 
 def _build_guest_api_url(keyword: str, start: int) -> str:
-    kw  = quote_plus(keyword)
-    loc = quote_plus(SEARCH_LOCATION)
+    kw = quote_plus(keyword)
     return (
         "https://www.linkedin.com/jobs-guest/jobs/api/seeMoreJobPostings/search"
-        f"?location={loc}&f_TPR=r604800&keywords={kw}&start={start}"
+        f"?location=Burkina+Faso&f_TPR=r604800&keywords={kw}&start={start}"
     )
 
 def _collect_job_urls_from_cards(html: str, seen: set) -> list:
@@ -3285,19 +3255,18 @@ def craw():
 
     print()
     print(C_HEADER("=" * 72))
-    print(C_HEADER("  LINKEDIN JOB SCRAPER + MISTRAL PARAPHRASE — BURKINA FASO"))
+    print(C_HEADER("  LINKEDIN JOB SCRAPER v7 + MISTRAL PARAPHRASE — BURKINA FASO"))
     print(C_HEADER("=" * 72))
-    print(f"  Location      : {SEARCH_LOCATION}")
     print(f"  Keywords      : {len(SEARCH_KEYWORDS)}")
     print(f"  Max pages     : {'unlimited' if not MAX_PAGES else MAX_PAGES} per keyword")
     print(f"  Job cap       : {'none' if not JOB_LIMIT else JOB_LIMIT}")
-    print(f"  Paraphrase    : {'✅ enabled' if ENABLE_PARAPHRASE else '❌ disabled'} (French & English; other languages skipped)")
+    print(f"  Paraphrase    : {'✅ enabled' if ENABLE_PARAPHRASE else '❌ disabled'} (skipped for Arabic descriptions)")
     print(f"  Apply/Website : ❌ LinkedIn URLs BLOCKED (blanked)")
     print(f"  Company URL   : ✅ LinkedIn company page URL KEPT")
     print(f"  Logo priority : company-website logo > LinkedIn logo")
     print(f"  Company name  : LinkedIn page > job page > job-card > URL slug > website domain")
     print(f"  Email cleanup : known-TLD truncation (fixes '.comtak' style junk)")
-    print(f"  Tracker file  : {PROCESSED_IDS_FILE}")
+    print(f"  Tracker file  : {PROCESSED_IDS_FILE} (full job details + descriptions)")
     print(f"  NLP available : {'✅' if _NLP_AVAILABLE else '⚠️  no sentence-transformers / language-tool'}")
     print(f"  Started       : {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
     print(C_HEADER("=" * 72))
@@ -3351,7 +3320,7 @@ def craw():
                         append_job_csv(job)
                         push_tracker_now(f"Tracker: posted {job['_jobId']}")
                     else:
-                        mark_failed(job["_jobId"], "wp_post_failed")
+                        mark_failed(job["_jobId"], "wp_post_failed", job)
                         print(C_RED("  ❌ WordPress post failed"))
                         push_tracker_now(f"Tracker: failed {job['_jobId']}")
             else:
@@ -3396,7 +3365,7 @@ def craw():
         print(f"    Not found    : {no_apply}")
 
         methods = Counter(j.get("_apply_method", "unknown") for j in jobs)
-        print(f"\n  {C_LABEL('Apply method breakdown:')}")
+        print(f"\n  {C_LABEL('Apply method breakdown (v7):')}")
         for method, count in methods.most_common():
             print(f"    {method:<35} {count}")
 
